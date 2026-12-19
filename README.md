@@ -1,0 +1,244 @@
+# Qwen4 Hyperdrive
+
+**Run Qwen4-35B-A3B locally on commodity hardware — with automatic inference optimization, a persistent API service, and OpenCode integration.**
+
+## Quickstart
+
+Run on an Ubuntu/Debian machine as your normal user (not root):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/main/setup.sh | bash
+```
+
+When installation and qualification finish, open any project in OpenCode:
+
+```bash
+~/.local/bin/qwen4-code
+```
+
+If `~/.local/bin` is on your `PATH`, simply run `qwen4-code`.
+
+The installer requests `sudo` when needed for packages, optional NVIDIA driver installation, and systemd setup. Review [setup.sh](setup.sh) before running it. The first installation can take considerable time, including a ~35.5 GB model download and multiple native inference benchmarks.
+
+## What it does
+
+Hyperdrive is a self-contained Bash bootstrap for a hardware-adaptive [llama.cpp](https://github.com/ggml-org/llama.cpp) deployment of [Qwen4-35B-A3B-OBLITERATED](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED). It is designed to extract useful performance even from older, inexpensive CPU-only machines.
+
+- Detects physical CPU cores, logical threads and available memory.
+- Compiles llama.cpp natively with OpenMP, OpenBLAS, CPU weight repacking, and optimized matrix kernels, with a link-time optimization fallback.
+- Detects NVIDIA hardware, attempts CUDA setup when applicable, and retains CPU inference as a fallback.
+- Reuses existing model weights, Ollama blobs, compiled binaries and qualified benchmark profiles.
+- Resumes interrupted GGUF downloads over HTTP/1.1, with retries and SHA-256 verification when remote checksum metadata is available.
+- Benchmarks thread counts, batch sizes, embedding-table loading, KV-cache precision and speculative decoding configurations.
+- Evaluates alternative importance-matrix GGUF quantizations when the reference capability checks are sufficient.
+- Promotes a faster configuration only after its speedup and applicable capability checks reproduce.
+- Installs a boot-enabled systemd service with automatic recovery and fallback profiles.
+- Installs OpenCode and provides a local OpenAI-compatible endpoint, web UI, health check and metrics.
+
+No dedicated GPU is required.
+
+## Measured CPU-only performance
+
+Initial qualification on a Shuttle system with an Intel Core i3-class CPU, **4 physical cores / 8 logical threads and 64 GB RAM**, using the original Q4_K_M model and a 32,768-token context. No CUDA device was available.
+
+| Configuration | Prose decode | Code decode | Combined decode |
+|---|---:|---:|---:|
+| 3 threads, no speculation | 9.71 TPS | 9.66 TPS | 9.68 TPS |
+| 4 threads, no speculation | 10.61 TPS | 10.52 TPS | 10.57 TPS |
+| 8 threads, no speculation | 10.83 TPS | 10.55 TPS | 10.69 TPS |
+| 8 threads, short n-gram speculation | 10.65 TPS | 16.36 TPS | 13.20 TPS |
+| **8 threads, short n-gram, lazy loading off** | **10.70 TPS** | **16.43 TPS** | **13.26 TPS** |
+| 8 threads, long n-gram speculation | 10.66 TPS | 3.61 TPS | 6.20 TPS |
+
+The best observed short n-gram trial improved the combined decode score by approximately **24%**, and coding throughput by approximately **56%** relative to the eight-thread non-speculative reference.
+
+Peak measured prompt processing was **24.17 TPS** during a repeat trial. The combined decode score is the geometric mean of the prose and code workload rates, not aggregate multi-user throughput.
+
+These are initial benchmark observations, not guaranteed rates or proof of full model-quality parity. Higher context occupancy, thermal limits, RAM bandwidth, different quantizations and speculative acceptance can change throughput substantially. On this machine, embedded MTP and hybrid MTP profiles aborted during initialization and were rejected. The initial exact-answer capability smoke tests were also inconclusive; the installer therefore retains the original weights rather than automatically switching to a lower-quality quantization.
+
+## Requirements
+
+| Component | Recommendation |
+|---|---|
+| Operating system | Ubuntu/Debian Linux with Bash, APT and systemd |
+| Architecture | x86-64 tested; other architectures require qualification |
+| Processor | Modern x86-64 CPU; native ISA detection, AVX2 preferred where available |
+| RAM | 64 GB recommended for the original text model |
+| Storage | SSD; allow at least 45 GB for the base model and build, preferably 115+ GB if testing both alternative quantizations |
+| GPU | Optional NVIDIA GPU with a compatible driver/toolkit |
+| Network | Internet for initial downloads and compilation dependencies |
+| Access | A regular user account with `sudo` privileges |
+
+Normal inference can run locally without an internet connection once the necessary artifacts are installed. OpenCode features or project integrations that use external services may still require connectivity.
+
+## Installation options
+
+Pass environment variables to Bash on the right side of the installer pipeline.
+
+**CPU-only, original model, no alternative quantization downloads:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/main/setup.sh | BACKEND=cpu TRY_QUANTS=0 bash
+```
+
+**Request a 128K context and a custom port:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/main/setup.sh | CTX=131072 PORT=17381 bash
+```
+
+**Force a new qualification run while reusing downloaded weights:**
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/main/setup.sh | RETUNE=1 bash
+```
+
+| Variable | Default | Description |
+|---|---|---|
+| `BACKEND` | `auto` | Detect CUDA and compare available backends; use `cpu` to force CPU-only |
+| `CTX` | `32768` | Requested deployment context; smaller contexts are attempted on failure |
+| `PORT` | `17381` | Preferred loopback port; installer searches nearby ports if occupied |
+| `RETUNE` | `0` | Set to `1` to ignore saved profiles and rerun qualification |
+| `TRY_QUANTS` | `1` | Consider alternative GGUF quants if the reference quality gate passes |
+| `AUTO_DRIVER` | `1` | Allow automatic NVIDIA driver installation if relevant; `0` skips driver installation |
+| `BENCH_TOKENS` | `96` | Generated tokens per benchmark workload |
+| `MODEL` | auto | Explicit readable local GGUF path for a fresh or forced qualification |
+| `REF` | `b13504` | llama.cpp source tag; use with `RETUNE=1` to qualify a different build |
+
+The advertised maximum model context is 1,048,576 tokens, but practical context capacity and throughput depend on hardware. A successful short-context benchmark does not qualify the full native context.
+
+## OpenCode
+
+Start from the current project directory:
+
+```bash
+qwen4-code
+```
+
+Or specify a project:
+
+```bash
+qwen4-code /path/to/project
+```
+
+The launcher waits for an inference-ready service, detects its active model context and configures the provider **`qwenhyperdrive/qwen4`**. It supports OpenCode's current standalone configuration as well as its legacy provider configuration. If your project overrides the default model, select the local model using `/models`.
+
+OpenCode v2 uses a dedicated configuration directory rather than overwriting your existing global settings. Project-specific configuration still applies; global integrations in your normal OpenCode configuration are not automatically copied into the dedicated profile.
+
+If the commands are not found:
+
+```bash
+export PATH="$HOME/.local/bin:$PATH"
+```
+
+## Service management
+
+The installer deploys `qwen4-hyperdrive.service` as a systemd system service running under the installing user. It is enabled at boot and runs independently of the OpenCode terminal.
+
+| Command | Action |
+|---|---|
+| `qwen4ctl start` | Start the service |
+| `qwen4ctl stop` | Stop inference |
+| `qwen4ctl restart` | Restart the service |
+| `qwen4ctl status` | Display systemd status |
+| `qwen4ctl logs` | Follow the service journal |
+| `qwen4ctl health` | Check HTTP health |
+| `qwen4ctl metrics` | Read inference metrics |
+| `qwen4ctl profile` | Display active model, context and qualified profile |
+| `qwen4ctl endpoint` | Display actual server URL |
+| `qwen4ctl enable` | Enable automatic startup and start the service |
+| `qwen4ctl disable` | Disable automatic startup and stop the service |
+
+Equivalent native commands:
+
+```bash
+sudo systemctl restart qwen4-hyperdrive
+systemctl status qwen4-hyperdrive
+sudo journalctl -u qwen4-hyperdrive -f
+```
+
+## API
+
+Default endpoint: **`http://127.0.0.1:17381/v1`**
+
+The port can change automatically if the preferred port is unavailable. Get the actual URL with `qwen4ctl endpoint`.
+
+| Path | Interface |
+|---|---|
+| `/` | Browser chat interface |
+| `/v1/chat/completions` | OpenAI-compatible chat |
+| `/v1/models` | Model discovery |
+| `/completion` | Native llama.cpp completion API |
+| `/health` | Readiness/health |
+| `/metrics` | Prometheus-format metrics |
+
+Example:
+
+```bash
+URL="$(qwen4ctl endpoint)"
+curl --noproxy '*' -fsS "$URL/v1/chat/completions" \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "model": "qwen4",
+    "messages": [
+      {"role": "user", "content": "Explain how a Bloom filter works."}
+    ],
+    "max_tokens": 256,
+    "stream": false
+  }'
+```
+
+The service binds to loopback by default. Do not expose the unauthenticated inference API directly to an untrusted network.
+
+## Qualification strategy
+
+1. **Provision:** reuse completed installations; discover CPU topology and NVIDIA devices; build missing backends.
+2. **Acquire:** reuse existing GGUFs or Ollama blobs; otherwise download the original model using resumable transfers.
+3. **Benchmark:** establish a non-speculative CPU reference, then compare permitted backends, threads, native MTP, n-gram and hybrid speculation, lazy loading, batch sizes and KV-cache formats.
+4. **Qualify:** retest promising profiles against the reference capability checks. Consider imatrix variants only when the reference gate is sufficiently reliable, and require at least an 8% reproducible gain over the optimized original weights before selecting one.
+5. **Deploy:** persist the winning profile and fallbacks, choose an available port, start the systemd service and verify actual inference.
+
+The capability tests are limited smoke checks of exact-format answers and structured tool calls; they are not comprehensive model evaluations.
+
+### Model candidates
+
+| Artifact | Approximate size | Role |
+|---|---:|---|
+| Original Q4_K_M | 35.5 GB | Default / reference |
+| i1-Q4_K_S | 34.8 GB | Balanced candidate |
+| i1-IQ4_XS | 31.1 GB | More compact four-bit candidate |
+
+The alternate weights come from [mradermacher's importance-matrix quantizations](https://huggingface.co/mradermacher/Qwen4-35B-A3B-OBLITERATED-i1-GGUF). They are not automatically preferred merely because they are smaller.
+
+## Data and logs
+
+| Location | Contents |
+|---|---|
+| `~/.cache/qwen4-hyperdrive/models/` | Downloaded GGUFs and resumable partial files |
+| `~/.cache/qwen4-hyperdrive/build-*` | Native llama.cpp builds |
+| `~/.cache/qwen4-hyperdrive/winner.json` | Qualified winner, original fallback and reference |
+| `~/.cache/qwen4-hyperdrive/logs/service-benchmarks.jsonl` | Per-profile benchmark results |
+| `~/.cache/qwen4-hyperdrive/logs/qualify-*.log` | Detailed qualification logs |
+| `~/.local/share/qwen4-hyperdrive/` | Runtime, persistent profiles, settings and active state |
+| `/etc/systemd/system/qwen4-hyperdrive.service` | Service definition |
+| `~/.local/bin/qwen4-code`, `qwen4ctl` | Client and management launchers |
+
+## Troubleshooting
+
+- **Download interrupted:** rerun the installer. It retains partial downloads and attempts to resume them rather than downloading the whole model again.
+- **MTP or another profile fails to initialize:** qualification rejects it and continues with other profiles. Native MTP support is dependent on the GGUF and llama.cpp build.
+- **Service active but not ready:** run `qwen4ctl logs` and `qwen4ctl health`. Loading large weights takes time, and systemd process status alone does not guarantee inference readiness.
+- **Insufficient RAM:** close other inference processes, use a smaller `CTX`, or allow the service to fall back to a smaller context. Do not assume that disk-backed paging will sustain interactive throughput.
+- **A port is occupied:** the installer chooses a nearby available port; always use `qwen4ctl endpoint` rather than assuming the default.
+- **Upgrading or rerunning:** successful profiles and model files are reused. The managed service is stopped while the installer prepares its new configuration.
+- **CUDA driver requires reboot:** reboot when appropriate and rerun with `RETUNE=1` to test the newly available backend.
+- **OpenCode selects another model:** use `/models` and select `qwenhyperdrive/qwen4`.
+
+## Upstream projects
+
+- [llama.cpp](https://github.com/ggml-org/llama.cpp) — inference and serving engine.
+- [OBLITERATUS/Qwen4-35B-A3B-OBLITERATED](https://huggingface.co/OBLITERATUS/Qwen4-35B-A3B-OBLITERATED) — default model.
+- [mradermacher/Qwen4-35B-A3B-OBLITERATED-i1-GGUF](https://huggingface.co/mradermacher/Qwen4-35B-A3B-OBLITERATED-i1-GGUF) — alternate model quantizations.
+- [OpenCode](https://opencode.ai/) — local coding-agent client.
+
+Model artifacts and upstream software retain their respective licenses. Refer to their repositories and model cards for applicable terms.
