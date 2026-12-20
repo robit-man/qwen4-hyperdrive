@@ -14,6 +14,35 @@ SETUP = (ROOT / "setup.sh").read_text()
 
 
 class ClientTests(unittest.TestCase):
+    def test_client_reuses_a_healthy_runtime_before_starting_systemd(self):
+        runtime = SETUP.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        names = {"ready_runtime", "client_runtime"}
+        functions = [node for node in ast.parse(runtime).body
+                     if isinstance(node, ast.FunctionDef) and node.name in names]
+        with tempfile.TemporaryDirectory() as directory:
+            state = Path(directory)
+            active = {"port": 17381, "context": 1048576}
+            settings = {"port": 17381}
+            started = []
+            namespace = {
+                "STATE": state, "SERVICE": "qwen4-hyperdrive.service",
+                "subprocess": subprocess,
+                "read_json": lambda path: settings if path.name == "settings.json" else active,
+                "request": lambda *args, **kwargs: {"status": "ok"},
+                "run": started.append,
+                "wait_ready": lambda: active,
+            }
+            exec(compile(ast.Module(body=functions, type_ignores=[]), "hyperdrive.py", "exec"), namespace)
+            with patch.object(subprocess, "run") as systemctl:
+                self.assertEqual(namespace["client_runtime"](), active)
+                systemctl.assert_not_called()
+            self.assertEqual(started, [])
+
+            namespace["request"] = lambda *args, **kwargs: {"status": "loading"}
+            with patch.object(subprocess, "run", return_value=subprocess.CompletedProcess([], 3)):
+                self.assertEqual(namespace["client_runtime"](), active)
+            self.assertEqual(started, [["sudo", "systemctl", "start", namespace["SERVICE"]]])
+
     def test_both_npm_clients_are_installed_in_the_user_prefix(self):
         functions = SETUP[SETUP.index("ensure_npm() {"):SETUP.index('\nif [[ -z "$STAGE_ONLY" ]]; then\ninstall_agent_clients\n')]
         with tempfile.TemporaryDirectory() as directory:

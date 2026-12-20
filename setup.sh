@@ -2178,6 +2178,9 @@ def serve():
     ram_setting = settings.get("ram_reserve_mib", "auto")
     vram_setting = settings.get("vram_reserve_mib", "auto")
 
+    # A different supervisor may already own the configured listener. Check
+    # before deleting its active record or doing memory-intensive qualification.
+    free_port(port)
     active = STATE / "active.json"
     active.unlink(missing_ok=True)
 
@@ -2288,6 +2291,19 @@ def serve():
     raise SystemExit(1)
 
 
+def ready_runtime(port):
+    active = read_json(STATE / "active.json")
+    if not isinstance(active, dict) or active.get("port") != port or not active.get("context"):
+        return None
+    try:
+        health = request(port, "/health", timeout=2)
+        if isinstance(health, dict) and health.get("status") == "ok":
+            return active
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def wait_ready(timeout=900):
     settings = read_json(STATE / "settings.json")
     port = settings["port"]
@@ -2295,17 +2311,9 @@ def wait_ready(timeout=900):
 
     while time.monotonic() < deadline:
 
-        try:
-            active = read_json(STATE / "active.json")
-
-            if active and \
-               active.get("port") == port and \
-               request(port, "/health", timeout=2).get("status") == "ok":
-
-                return active
-
-        except Exception:
-            pass
+        active = ready_runtime(port)
+        if active:
+            return active
 
         time.sleep(2)
 
@@ -2366,6 +2374,11 @@ def report_prefill(seconds):
 # ============================================================
 
 def client_runtime():
+    port = read_json(STATE / "settings.json")["port"]
+    active = ready_runtime(port)
+    if active:
+        return active
+
     status = subprocess.run(
         ["systemctl", "is-active", "--quiet", SERVICE]
     )
