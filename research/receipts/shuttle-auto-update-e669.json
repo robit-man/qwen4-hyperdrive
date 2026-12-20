@@ -1,0 +1,29 @@
+{
+  "update_status": {
+    "installed_revision": "e6692e9f3c856e29e1d43ce7baa90512bd479530",
+    "current_release": "e6692e9f3c856e29e1d43ce7baa90512bd479530",
+    "previous_release": "b0201f89c71c6fe9f9cb911106761d48ed936d78",
+    "phase": "installed",
+    "checked_at": "2026-12-20T11:17:00Z",
+    "pending_revision": null,
+    "error": null,
+    "previous_revision": "b0201f89c71c6fe9f9cb911106761d48ed936d78",
+    "restart_required": true,
+    "awaiting_startup": false,
+    "failed_revision": null
+  },
+  "active_runtime_release": "e6692e9f3c856e29e1d43ce7baa90512bd479530",
+  "runtime_digest": "b2da1d7fb1c4129ef2dcda092159911407f31c2cdf815635474ddd553ca56cfc",
+  "current_runtime_sha256": "b2da1d7fb1c4129ef2dcda092159911407f31c2cdf815635474ddd553ca56cfc",
+  "active_context": 1048576,
+  "validated_profile_version": 4,
+  "validated_profile_sampled_tps": 10.718938912139079,
+  "verified_before_private_native_screen": {
+    "health": "ok",
+    "actual_slot_context": 1048576,
+    "timer_enabled": true,
+    "timer_active": true,
+    "activation_started_utc": "2026-12-20T11:15:59Z",
+    "activation_finished_utc": "2026-12-20T11:17:00Z"
+  }
+}

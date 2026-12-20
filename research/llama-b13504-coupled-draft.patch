@@ -1,0 +1,99 @@
+diff --git a/common/speculative.h b/common/speculative.h
+--- a/common/speculative.h
++++ b/common/speculative.h
+@@ -4,6 +4,7 @@
+ #include "common.h"
+ 
+ struct common_speculative;
++struct common_sampler;
+ 
+ // comma separated list the provided types
+ std::string common_speculative_type_name_str(const std::vector<enum common_speculative_type> & types);
+@@ -79,6 +80,9 @@
+     // the target's temp and seed, read only when the drafter samples probabilistically
+     float    temp = 1.0f;
+     uint32_t seed = LLAMA_DEFAULT_SEED;
++
++    // Optional read-only source for a private draft sampler clone.
++    common_sampler * target_sampler = nullptr;
+ };
+ 
+ common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2308,6 +2308,7 @@
+         // keep track of which sequences are still drafting
+         int n_drafting = 0;
+         std::vector<bool> drafting(n_seq);
++        std::vector<common_sampler_ptr> coupled(n_seq);
+ 
+         for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
+             auto & dp = dparams[seq_id];
+@@ -2318,7 +2319,11 @@
+ 
+             n_drafting++;
+             drafting[seq_id] = true;
+-            // greedy drafting leaves no candidates behind, so the verifier falls back to sample-and-match
++            if (dp.target_sampler && !params.backend_sampling) {
++                coupled[seq_id].reset(common_sampler_clone(dp.target_sampler));
++                dp.result_q = nullptr;
++            }
++            // greedy and coupled drafting both use the full target's original sample-and-match path.
+             if (!params.probabilistic) {
+                 dp.result_q = nullptr;
+             }
+@@ -2329,7 +2334,7 @@
+             }
+ 
+             // a reset reseeds the chain, which breaks probabilistic drafting
+-            if (!dp.result_q) {
++            if (!dp.result_q && !coupled[seq_id]) {
+                 common_sampler_reset(smpls[seq_id].get());
+             }
+ 
+@@ -2378,9 +2383,10 @@
+                     continue;
+                 }
+ 
+-                auto * smpl = smpls[seq_id].get();
+-
+-                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], true);
++                const bool is_coupled = bool(coupled[seq_id]);
++                auto * smpl = is_coupled ? coupled[seq_id].get() : smpls[seq_id].get();
++
++                const llama_token id_sampled = common_sampler_sample(smpl, ctx_dft, i_last[seq_id], !is_coupled);
+                 const float * h_row = llama_get_embeddings_nextn_ith(ctx_dft, i_last[seq_id]);
+ 
+                 const auto * cur_p = common_sampler_get_candidates(smpl, true);
+@@ -2392,10 +2398,12 @@
+                 }
+ 
+                 // add drafted token for each sequence
+-                const llama_token id = dparams.at(seq_id).result_q ? id_sampled : cur_p->data[0].id;
+-
+-                // only collect very high-confidence draft tokens
+-                if (cur_p->data[0].p < params.p_min) {
++                const llama_token id = (is_coupled || dparams.at(seq_id).result_q) ? id_sampled : cur_p->data[0].id;
++
++                // Apply confidence to the actual proposed token when its RNG
++                // draw is coupled to a clone of the target sampler.
++                const float confidence = is_coupled ? cur_p->data[cur_p->selected].p : cur_p->data[0].p;
++                if (confidence < params.p_min) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+ 
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -4266,6 +4266,10 @@
+                             /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                             /* .temp     = */ slot.task->params.sampling.temp,
+                             /* .seed     = */ slot.task->params.sampling.seed,
++                            /* .target_sampler = */ std::getenv("HYPERDRIVE_COUPLED_DRAFT") && !spec_reject &&
++                                !slot.task->params.sampling.backend_sampling && slot.task->params.sampling.grammar.empty() &&
++                                slot.task->params.sampling.reasoning_budget_tokens < 0 && !slot.task->params.sampling.reasoning_control
++                                ? slot.smpl.get() : nullptr,
+                         };
+ 
+                         drafting.push_back(&slot);

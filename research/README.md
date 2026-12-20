@@ -36,6 +36,10 @@ For a cross-layout oracle, compile `verify_target.cpp` with `-DHYPERDRIVE_LOGIT_
 
 The separate `llama-b13504-tiny-proposal.patch` applies after the exact-verification patch. It exposes the compact head through `HYPERDRIVE_TINY_PROPOSAL=FILE` in the detached MTP experiment, uses ordinary exact sample-and-match verification, and bypasses detached MTP catch-up. Use the original full target, an existing detached MTP file to supply the context interface, and the Q8_0 proposal. A three-token maximum and minimum proposal confidence of 0.8 were used in the workstation screen. The lower committed throughput relative to the fixed hybrid ended this candidate's qualification.
 
+## Coupled sampler proposal experiment
+
+`llama-b13504-coupled-draft.patch` applies after the exact-verification patch. Set `HYPERDRIVE_COUPLED_DRAFT=1` and `--no-spec-draft-backend-sampling` for the detached MTP experiment. The draft uses a private clone of the target sampler and shares its random-state position while the original target sampler remains the authority for exact sample-and-match output. The experiment falls back to the ordinary proposal path for grammar, reasoning-budget and backend-sampled requests. The tested lower-confidence depth-six and depth-twelve arms were slower and are unqualified for serving.
+
 ## CPU cache allocation and MTP input ownership
 
 Apply `llama-b13504-mtp-updates-only.patch` after the exact-verification patch to evaluate an explicit `HYPERDRIVE_MTP_CACHE_KEYS_ONLY=1` mode together with `HYPERDRIVE_MTP_CACHE_ONLY=1`. The update-only graph creates and writes only the indexer inputs consumed by raw-key and pooled-key cache updates. The earlier unconditional pooled mask write was the cause of the input-buffer overlap. Reproduce with a generic long-prompt and additional cache-follow-up and longer-prefix requests before enabling this research variant.
