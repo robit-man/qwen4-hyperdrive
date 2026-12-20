@@ -1,0 +1,889 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+index 79ca8d5..5d2358e 100644
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -2629,6 +2629,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+ 
+         // consecutive accept rounds with low acceptance fraction (< 0.5)
+         int n_low = 0;
++        // Increase proposal depth only after actual accepted tokens.
++        int depth = 4;
++        int good_rounds = 0;
++        int cooldown = 0;
+     };
+ 
+     std::vector<seq_info> sinfos;
+@@ -2661,6 +2665,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+ 
+         sinfo.i_last = 0;
+         sinfo.n_draft_last = 0;
++        sinfo.depth = 4;
++        sinfo.good_rounds = 0;
++        sinfo.cooldown = 0;
+ 
+         const size_t n = mod.get_n();
+         if (prompt.size() < n) {
+@@ -2694,6 +2701,44 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+ 
+         sinfo.n_draft_last = 0;
+ 
++        if (std::getenv("HYPERDRIVE_SUFFIX_DRAFT")) {
++            // Look up exact suffixes in the actual prompt. The verifier still
++            // evaluates every proposed token with the intact target model.
++            if (sinfo.cooldown > 0) {
++                --sinfo.cooldown;
++                return;
++            }
++            const size_t length = prompt.size();
++            if (length < 8) return;
++            size_t best_length = 0, best_end = 0, consensus = 0;
++            bool ambiguous = false;
++            const size_t lower = length > 65536 ? length-65536 : 0;
++            for (size_t end = length-1; end > lower; --end) {
++                if (prompt[end] != dparams.id_last || end+1 >= length) continue;
++                size_t match = 1;
++                while (match < 32 && match <= end && match <= length &&
++                       prompt[end-match] == prompt[length-match]) ++match;
++                if (match > best_length) {
++                    best_length = match;
++                    best_end = end;
++                    consensus = 1;
++                    ambiguous = false;
++                } else if (match == best_length) {
++                    ++consensus;
++                    if (prompt[end+1] != prompt[best_end+1]) ambiguous = true;
++                }
++            }
++            if (best_length < 4 || (best_length < 8 && (consensus < 2 || ambiguous))) return;
++            int max_tokens = std::min(params.n_max, sinfo.depth);
++            if (dparams.n_max >= 0) max_tokens = std::min(max_tokens, dparams.n_max);
++            if (best_length < 8) max_tokens = std::min(max_tokens, 2);
++            if (max_tokens <= 0) return;
++            const size_t count = std::min<size_t>(max_tokens, length-best_end-1);
++            result.assign(prompt.begin()+best_end+1, prompt.begin()+best_end+1+count);
++            sinfo.n_draft_last = result.size();
++            return;
++        }
++
+         const size_t cur_len = prompt.size();
+         if (cur_len < mod.get_n()) {
+             return;
+@@ -2765,6 +2810,21 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+ 
+         auto & sinfo = sinfos[seq_id];
+ 
++        if (std::getenv("HYPERDRIVE_SUFFIX_DRAFT")) {
++            if (!sinfo.n_draft_last) return;
++            if (n_accepted == sinfo.n_draft_last) {
++                if (++sinfo.good_rounds >= 2) {
++                    sinfo.depth = std::min(params.n_max, sinfo.depth+2);
++                    sinfo.good_rounds = 0;
++                }
++            } else if (n_accepted*2 < sinfo.n_draft_last) {
++                sinfo.good_rounds = 0;
++                sinfo.depth = std::max(1, sinfo.depth/2);
++                if (n_accepted == 0) sinfo.cooldown = 4;
++            }
++            return;
++        }
++
+         // compute acceptance fraction if we have a recorded draft length
+         if (sinfo.n_draft_last > 0) {
+             const double f_acc = (double)n_accepted / (double)sinfo.n_draft_last;
+diff --git a/ggml/include/ggml.h b/ggml/include/ggml.h
+index 9a824d4..789584a 100644
+--- a/ggml/include/ggml.h
++++ b/ggml/include/ggml.h
+@@ -51,6 +51,8 @@
+ #define GGML_MAX_SRC            10
+ #define GGML_MAX_N_THREADS      512
+ #define GGML_MAX_OP_PARAMS      64
++// Reserved for MUL_MAT and MUL_MAT_ID small-batch verification arithmetic.
++#define GGML_MUL_MAT_VERIFY_PARAM (GGML_MAX_OP_PARAMS / sizeof(int32_t) - 1)
+ 
+ #ifndef GGML_MAX_NAME
+ #   define GGML_MAX_NAME        64
+diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
+index 72a7519..d6cbf8d 100644
+--- a/ggml/src/ggml-cpu/arch/x86/quants.c
++++ b/ggml/src/ggml-cpu/arch/x86/quants.c
+@@ -2552,6 +2552,54 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+ #endif
+ }
+ 
++#if defined(__AVX2__)
++void ggml_vec_dot_q6_K_q8_K_pair(int n, float * s0, float * s1,
++        const void * vx, const void * vy0, const void * vy1) {
++    assert(n % QK_K == 0);
++    const block_q6_K * x = vx;
++    const block_q8_K * y0 = vy0;
++    const block_q8_K * y1 = vy1;
++    const __m256i m3 = _mm256_set1_epi8(3);
++    const __m256i m15 = _mm256_set1_epi8(15);
++    __m256 acc0 = _mm256_setzero_ps();
++    __m256 acc1 = _mm256_setzero_ps();
++    for (int i = 0; i < n / QK_K; ++i) {
++        const float dx = GGML_CPU_FP16_TO_FP32(x[i].d);
++        const float d0 = y0[i].d * dx;
++        const float d1 = y1[i].d * dx;
++        const __m128i scales = _mm_loadu_si128((const __m128i *)x[i].scales);
++        const __m256i scales16 = _mm256_cvtepi8_epi16(scales);
++        const __m256i sub0 = _mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)y0[i].bsums), scales16), 5);
++        const __m256i sub1 = _mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i *)y1[i].bsums), scales16), 5);
++        __m256i sum0 = _mm256_setzero_si256();
++        __m256i sum1 = _mm256_setzero_si256();
++        for (int j = 0; j < QK_K/128; ++j) {
++            const __m256i low0 = _mm256_loadu_si256((const __m256i *)(x[i].ql + j*64));
++            const __m256i low1 = _mm256_loadu_si256((const __m256i *)(x[i].ql + j*64 + 32));
++            const __m256i high = _mm256_loadu_si256((const __m256i *)(x[i].qh + j*32));
++            const __m256i q[4] = {
++                _mm256_or_si256(_mm256_and_si256(low0,m15),_mm256_slli_epi16(_mm256_and_si256(high,m3),4)),
++                _mm256_or_si256(_mm256_and_si256(low1,m15),_mm256_slli_epi16(_mm256_and_si256(high,_mm256_set1_epi8(12)),2)),
++                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(low0,4),m15),_mm256_and_si256(high,_mm256_set1_epi8(48))),
++                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(low1,4),m15),_mm256_srli_epi16(_mm256_and_si256(high,_mm256_set1_epi8(-64)),2))
++            };
++            for (int k = 0; k < 4; ++k) {
++                const __m256i sc = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales,get_scale_shuffle(j*4+k)));
++                const int offset=j*128+k*32;
++                const __m256i a0=_mm256_loadu_si256((const __m256i *)(y0[i].qs+offset));
++                const __m256i a1=_mm256_loadu_si256((const __m256i *)(y1[i].qs+offset));
++                sum0=_mm256_add_epi32(sum0,_mm256_madd_epi16(sc,_mm256_maddubs_epi16(q[k],a0)));
++                sum1=_mm256_add_epi32(sum1,_mm256_madd_epi16(sc,_mm256_maddubs_epi16(q[k],a1)));
++            }
++        }
++        acc0=_mm256_fmadd_ps(_mm256_set1_ps(d0),_mm256_cvtepi32_ps(_mm256_sub_epi32(sum0,sub0)),acc0);
++        acc1=_mm256_fmadd_ps(_mm256_set1_ps(d1),_mm256_cvtepi32_ps(_mm256_sub_epi32(sum1,sub1)),acc1);
++    }
++    *s0=hsum_float_8(acc0);
++    *s1=hsum_float_8(acc1);
++}
++#endif
++
+ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
+     assert(n % QK_K == 0);
+     assert(nrc == 1);
+diff --git a/ggml/src/ggml-cpu/arch/x86/repack.cpp b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+index b048e38..4ff1439 100644
+--- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
++++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
+@@ -1684,6 +1684,185 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ #endif
+ }
+ 
++#if defined(__AVX2__)
++void ggml_gemv_q4_K_8x8_pair(int n, float * s0, float * s1, const void * vx,
++        const void * vy0, const void * vy1, int nc) {
++    assert(n % QK_K == 0 && nc % 8 == 0);
++    const int nb = n / QK_K;
++    static const uint32_t kmask1 = 0x3f3f3f3f;
++    static const uint32_t kmask2 = 0x0f0f0f0f;
++    static const uint32_t kmask3 = 0x03030303;
++    // Shuffle masks to rearrange delta and scale values to multiply with appropriate scales
++    __m128i deltamask = _mm_set_epi8(15, 14, 7, 6, 13, 12, 5, 4, 11, 10, 3, 2, 9, 8, 1, 0);
++    __m128i scalemask = _mm_set_epi8(7, 7, 3, 3, 6, 6, 2, 2, 5, 5, 1, 1, 4, 4, 0, 0);
++    // Permute mask used for easier vector processing at later stages
++    __m256i finalpermutemask = _mm256_set_epi32(7, 5, 3, 1, 6, 4, 2, 0);
++
++    // Mask to extract nibbles from bytes
++    const __m256i m4b = _mm256_set1_epi8(0x0F);
++
++    const block_q4_Kx8 * b_ptr_start = (const block_q4_Kx8 *)vx;
++    const block_q8_K * a_ptr[2] = {(const block_q8_K *)vy0, (const block_q8_K *)vy1};
++    float * outputs[2] = {s0,s1};
++
++    for (int x=0; x<nc/8; ++x) {
++        const block_q4_Kx8 * b_ptr=b_ptr_start+x*nb;
++        __m256 acc_row[2]={_mm256_setzero_ps(),_mm256_setzero_ps()};
++        __m256 acc_min_rows[2]={_mm256_setzero_ps(),_mm256_setzero_ps()};
++        for (int b=0;b<nb;++b) {
++            const __m256 col_scale_f32=GGML_F32Cx8_REARRANGE_LOAD(b_ptr[b].d,deltamask);
++            const __m256 col_dmin_f32=GGML_F32Cx8_LOAD(b_ptr[b].dmin);
++            __m256i iacc_b[2]={_mm256_setzero_si256(),_mm256_setzero_si256()};
++            __m256i iacc_min_b[2]={_mm256_setzero_si256(),_mm256_setzero_si256()};
++            __m256i q8s[2];
++            for(int y=0;y<2;++y) {
++                const __m256i q8sums=_mm256_loadu_si256((const __m256i*)a_ptr[y][b].bsums);
++                __m256i q=_mm256_castsi128_si256(_mm_hadd_epi16(_mm256_castsi256_si128(q8sums),_mm256_extracti128_si256(q8sums,1)));
++                q8s[y]=_mm256_permute2f128_si256(q,q,0);
++            }
++            for(int sb=0;sb<QK_K/64;++sb) {
++                    // Load the eight block_q4_K for two sub blocks quantized values interleaved with each other in chunks of eight - B0,B1 ....B6,B7
++                    const __m256i rhs_raw_vec_0123_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + sb * 256));
++                    const __m256i rhs_raw_vec_4567_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 32 + sb * 256));
++                    const __m256i rhs_raw_vec_0123_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 64 + sb * 256));
++                    const __m256i rhs_raw_vec_4567_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 96 + sb * 256));
++                    const __m256i rhs_raw_vec_0123_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 128 + sb * 256));
++                    const __m256i rhs_raw_vec_4567_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 160 + sb * 256));
++                    const __m256i rhs_raw_vec_0123_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 192 + sb * 256));
++                    const __m256i rhs_raw_vec_4567_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 224 + sb * 256));
++
++                    // 4-bit -> 8-bit
++                    // Values of the first sub block of eight block_q4_K structures for the sb loop
++                    const __m256i rhs_vec_0123_00 = _mm256_and_si256(rhs_raw_vec_0123_0, m4b);
++                    const __m256i rhs_vec_4567_00 = _mm256_and_si256(rhs_raw_vec_4567_0, m4b);
++                    const __m256i rhs_vec_0123_01 = _mm256_and_si256(rhs_raw_vec_0123_1, m4b);
++                    const __m256i rhs_vec_4567_01 = _mm256_and_si256(rhs_raw_vec_4567_1, m4b);
++                    const __m256i rhs_vec_0123_02 = _mm256_and_si256(rhs_raw_vec_0123_2, m4b);
++                    const __m256i rhs_vec_4567_02 = _mm256_and_si256(rhs_raw_vec_4567_2, m4b);
++                    const __m256i rhs_vec_0123_03 = _mm256_and_si256(rhs_raw_vec_0123_3, m4b);
++                    const __m256i rhs_vec_4567_03 = _mm256_and_si256(rhs_raw_vec_4567_3, m4b);
++
++                    // Values of the second sub block of eight block_q4_K structures when sb = 1
++                    const __m256i rhs_vec_0123_10 = _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_0123_0, 4), m4b);
++                    const __m256i rhs_vec_4567_10 = _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_4567_0, 4), m4b);
++                    const __m256i rhs_vec_0123_11 = _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_0123_1, 4), m4b);
++                    const __m256i rhs_vec_4567_11 = _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_4567_1, 4), m4b);
++                    const __m256i rhs_vec_0123_12 = _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_0123_2, 4), m4b);
++                    const __m256i rhs_vec_4567_12 = _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_4567_2, 4), m4b);
++                    const __m256i rhs_vec_0123_13 = _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_0123_3, 4), m4b);
++                    const __m256i rhs_vec_4567_13 = _mm256_and_si256(_mm256_srli_epi16(rhs_raw_vec_4567_3, 4), m4b);
++
++                    uint32_t utmp_0[4], utmp_1[4];
++
++                    // Scales and Mins of corresponding sub blocks from different Q8_K structures are stored together
++                    // The below block is for eg to extract first sub block's scales and mins from different Q4_K structures for the sb loop
++                    memcpy(utmp_0, b_ptr[b].scales + 24 * sb, 12);
++                    utmp_0[3] = ((utmp_0[2] >> 4) & kmask2) | (((utmp_0[1] >> 6) & kmask3) << 4);
++                    const uint32_t uaux_0 = utmp_0[1] & kmask1;
++                    utmp_0[1] = (utmp_0[2] & kmask2) | (((utmp_0[0] >> 6) & kmask3) << 4);
++                    utmp_0[2] = uaux_0;
++                    utmp_0[0] &= kmask1;
++
++                    // The below block is for eg to extract second sub block's scales and mins from different Q4_K structures for the sb loop
++                    memcpy(utmp_1, b_ptr[b].scales + 12 + sb * 24, 12);
++                    utmp_1[3] = ((utmp_1[2] >> 4) & kmask2) | (((utmp_1[1] >> 6) & kmask3) << 4);
++                    const uint32_t uaux_1 = utmp_1[1] & kmask1;
++                    utmp_1[1] = (utmp_1[2] & kmask2) | (((utmp_1[0] >> 6) & kmask3) << 4);
++                    utmp_1[2] = uaux_1;
++                    utmp_1[0] &= kmask1;
++
++                    // Scales of first sub block in the sb loop
++                    const __m128i mins_and_scales_0 = _mm_set_epi32(utmp_0[3], utmp_0[2], utmp_0[1], utmp_0[0]);
++                    __m128i scales_rearrange_0 = _mm_shuffle_epi8(mins_and_scales_0, scalemask);
++                    __m256i scales_0 = _mm256_cvtepu8_epi16(scales_rearrange_0);
++
++                    // Scales of second sub block in the sb loop
++                    __m128i mins_and_scales_1 = _mm_set_epi32(utmp_1[3], utmp_1[2], utmp_1[1], utmp_1[0]);
++                    __m128i scales_rearrange_1 = _mm_shuffle_epi8(mins_and_scales_1, scalemask);
++                    __m256i scales_1 = _mm256_cvtepu8_epi16(scales_rearrange_1);
++
++                    // Mins of first and second sub block of Q4_K block are arranged side by side
++                    __m256i mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(_mm_shuffle_epi32(mins_and_scales_0, 78), _mm_shuffle_epi32(mins_and_scales_1, 78)));
++
++                for(int y=0;y<2;++y) {
++                    // Load the two sub block values corresponding to sb in block_q8_K in batches of 16 bytes and replicate the same across 256 bit vector
++                    __m256i lhs_vec_00 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(a_ptr[y][b].qs + sb * 64)));
++                    __m256i lhs_vec_01 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(a_ptr[y][b].qs + 16 + sb * 64)));
++                    __m256i lhs_vec_10 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(a_ptr[y][b].qs + 32 + sb * 64)));
++                    __m256i lhs_vec_11 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(a_ptr[y][b].qs + 48 + sb * 64)));
++
++                    lhs_vec_00 = _mm256_permute2f128_si256(lhs_vec_00, lhs_vec_00, 0);
++                    lhs_vec_01 = _mm256_permute2f128_si256(lhs_vec_01, lhs_vec_01, 0);
++                    lhs_vec_10 = _mm256_permute2f128_si256(lhs_vec_10, lhs_vec_10, 0);
++                    lhs_vec_11 = _mm256_permute2f128_si256(lhs_vec_11, lhs_vec_11, 0);
++
++                    // Dot product done within 32 bit lanes and accumulated in the same vector
++                    // First done for first sub block and then for second sub block in each sb
++                    // B0(0-3) B4(0-3) B1(0-3) B5(0-3) B2(0-3) B6(0-3) B3(0-3) B7(0-3) with A0(0-3)
++                    // B0(4-7) B4(4-7) B1(4-7) B5(4-7) B2(4-7) B6(4-7) B3(4-7) B7(4-7) with A0(4-7)
++                    // ...........................................................................
++                    // B0(28-31) B4(28-31) B1(28-31) B5(28-31) B2(28-31) B6(28-31) B3(28-31) B7(28-31) with A0(28-31)
++
++
++                    __m256i iacc_0 = _mm256_setzero_si256();
++                    __m256i iacc_1 = _mm256_setzero_si256();
++
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_00 ,_mm256_shuffle_epi32(rhs_vec_4567_00, 177), 170), _mm256_shuffle_epi32(lhs_vec_00, 0)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_00, 177) ,rhs_vec_4567_00, 170), _mm256_shuffle_epi32(lhs_vec_00, 85)));
++
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_01 ,_mm256_shuffle_epi32(rhs_vec_4567_01, 177), 170), _mm256_shuffle_epi32(lhs_vec_00, 170)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_01, 177) ,rhs_vec_4567_01, 170), _mm256_shuffle_epi32(lhs_vec_00, 255)));
++
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_02 ,_mm256_shuffle_epi32(rhs_vec_4567_02, 177), 170), _mm256_shuffle_epi32(lhs_vec_01, 0)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_02, 177) ,rhs_vec_4567_02, 170), _mm256_shuffle_epi32(lhs_vec_01, 85)));
++
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_03 ,_mm256_shuffle_epi32(rhs_vec_4567_03, 177), 170), _mm256_shuffle_epi32(lhs_vec_01, 170)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_03, 177) ,rhs_vec_4567_03, 170), _mm256_shuffle_epi32(lhs_vec_01, 255)));
++
++                    iacc_0 = _mm256_madd_epi16(iacc_0, scales_0);
++
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_10 ,_mm256_shuffle_epi32(rhs_vec_4567_10, 177), 170), _mm256_shuffle_epi32(lhs_vec_10, 0)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_10, 177) ,rhs_vec_4567_10, 170), _mm256_shuffle_epi32(lhs_vec_10, 85)));
++
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_11 ,_mm256_shuffle_epi32(rhs_vec_4567_11, 177), 170), _mm256_shuffle_epi32(lhs_vec_10, 170)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_11, 177) ,rhs_vec_4567_11, 170), _mm256_shuffle_epi32(lhs_vec_10, 255)));
++
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_12 ,_mm256_shuffle_epi32(rhs_vec_4567_12, 177), 170), _mm256_shuffle_epi32(lhs_vec_11, 0)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_12, 177) ,rhs_vec_4567_12, 170), _mm256_shuffle_epi32(lhs_vec_11, 85)));
++
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_13 ,_mm256_shuffle_epi32(rhs_vec_4567_13, 177), 170), _mm256_shuffle_epi32(lhs_vec_11, 170)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_13, 177) ,rhs_vec_4567_13, 170), _mm256_shuffle_epi32(lhs_vec_11, 255)));
++
++                    iacc_1 = _mm256_madd_epi16(iacc_1, scales_1);
++
++                    // Accumulate the iacc value for one sb
++                    __m256i iacc_sb = _mm256_add_epi32(iacc_0, iacc_1);
++
++                    // Broadcast the bsums of the two sub blocks  of the iteration of Q8_K across the vector
++                    // Multiply-Add with corresponding mins of Q4_Kx8 with bsums
++                    __m256i q8s_sb = _mm256_shuffle_epi32(q8s[y], 0);
++                    __m256i iacc_min_sb = _mm256_madd_epi16(q8s_sb, mins_01);
++                    q8s[y] = _mm256_bsrli_epi128(q8s[y], 4);
++
++                    // Accumulate for the complete block
++                    iacc_b[y] = _mm256_add_epi32(iacc_b[y], iacc_sb);
++                    iacc_min_b[y] = _mm256_add_epi32(iacc_min_b[y], iacc_min_sb);
++                }
++            }
++            for(int y=0;y<2;++y) {
++                const __m256 row_scale_f32=_mm256_set1_ps(a_ptr[y][b].d);
++                acc_row[y]=_mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_b[y]),_mm256_mul_ps(col_scale_f32,row_scale_f32),acc_row[y]);
++                acc_min_rows[y]=_mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_min_b[y]),_mm256_mul_ps(col_dmin_f32,row_scale_f32),acc_min_rows[y]);
++            }
++        }
++        for(int y=0;y<2;++y) {
++            acc_row[y]=_mm256_permutevar8x32_ps(acc_row[y],finalpermutemask);
++            _mm256_storeu_ps(outputs[y]+x*8,_mm256_sub_ps(acc_row[y],acc_min_rows[y]));
++        }
++    }
++}
++#endif
++
+ void ggml_gemv_iq4_nl_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+ #if defined(__AVX2__)
+     __m256i signextendlut = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
+diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
+index dc1a349..04c6aa7 100644
+--- a/ggml/src/ggml-cpu/ggml-cpu.c
++++ b/ggml/src/ggml-cpu/ggml-cpu.c
+@@ -1239,6 +1239,55 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+     assert(ne12 % ne02 == 0);
+     assert(ne13 % ne03 == 0);
+ 
++#if defined(__AVX2__) && !defined(__AVX512F__)
++    if (type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
++        num_rows_per_vec_dot == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        ir1_end-ir1_start >= 2 && ir1_end-ir1_start <= 16 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_F32"))) {
++        for(int64_t first=ir0_start;first<ir0_end;first+=16) {
++            for(int64_t col=ir1_start;col<ir1_end;col+=2) {
++                const float * y0=(const float *)((const char *)src1->data+col*nb11);
++                float * d0=(float *)((char *)dst->data+col*nb1);
++                for(int64_t row=first;row<MIN(first+16,ir0_end);++row) {
++                    const float * x=(const float *)((const char *)src0->data+row*nb01);
++                    if(col+1<ir1_end) {
++                        const float * y1=(const float *)((const char *)src1->data+(col+1)*nb11);
++                        float * d1=(float *)((char *)dst->data+(col+1)*nb1);
++                        ggml_vec_dot_f32_pair(ne00,d0+row,d1+row,x,y0,y1);
++                    } else {
++                        vec_dot(ne00,d0+row,0,x,0,y0,0,1);
++                    }
++                }
++            }
++        }
++        return;
++    }
++#endif
++
++#if defined(__AVX2__)
++    if (type == GGML_TYPE_Q6_K && dst->type == GGML_TYPE_F32 && num_rows_per_vec_dot == 1 &&
++        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
++        ir1_end - ir1_start >= 2 && ir1_end - ir1_start <= 16 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q6"))) {
++        const size_t stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
++        for (int64_t first = ir0_start; first < ir0_end; first += 16) {
++            for (int64_t col = ir1_start; col < ir1_end; col += 2) {
++                const char * y0 = (const char *)wdata + col*stride;
++                float * d0 = (float *)((char *)dst->data + col*nb1);
++                for (int64_t row = first; row < MIN(first+16,ir0_end); ++row) {
++                    const char * x = (const char *)src0->data + row*nb01;
++                    if (col+1 < ir1_end) {
++                        const char * y1 = y0+stride;
++                        float * d1 = (float *)((char *)dst->data + (col+1)*nb1);
++                        ggml_vec_dot_q6_K_q8_K_pair(ne00,d0+row,d1+row,x,y0,y1);
++                    } else {
++                        vec_dot(ne00,d0+row,0,x,0,y0,0,1);
++                    }
++                }
++            }
++        }
++        return;
++    }
++#endif
++
+     // block-tiling attempt
+     const int64_t blck_0 = 16;
+     const int64_t blck_1 = 16;
+@@ -1372,8 +1421,11 @@ void ggml_compute_forward_mul_mat(
+         return;
+     }
+ 
+-    // If tiled is supported, it will execute the full op here and we return
+-    if (ggml_compute_forward_mul_mat_tiled(params, dst)) {
++    // Small verification batches can use the same vector arithmetic as
++    // single-token inference. In Qwen4, router rounding differences can
++    // change selected experts and amplify through later blocks.
++    const bool exact_verify = src1->ne[1] > 1 && src1->ne[1] <= 16 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM];
++    if (!exact_verify && ggml_compute_forward_mul_mat_tiled(params, dst)) {
+         ggml_compute_forward_mul_mat_scale(params, dst);
+         return;
+     }
+@@ -1417,7 +1469,7 @@ void ggml_compute_forward_mul_mat(
+ 
+     const bool src1_cont = ggml_is_contiguous(src1);
+ 
+-    if (!params->use_ref && src1_cont) {
++    if (!exact_verify && !params->use_ref && src1_cont) {
+         for (int64_t i13 = 0; i13 < ne13; i13++)
+             for (int64_t i12 = 0; i12 < ne12; i12++)
+                 if (!llamafile_sgemm(params,
+@@ -1495,7 +1547,7 @@ UseGgmlGemm1:;
+     ggml_barrier(params->threadpool);
+ 
+ #if GGML_USE_LLAMAFILE
+-    if (!params->use_ref && src1->type != vec_dot_type) {
++    if (!exact_verify && !params->use_ref && src1->type != vec_dot_type) {
+         const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
+         const size_t row_size = ggml_row_size(vec_dot_type, ne10);
+ 
+@@ -1627,6 +1679,31 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+     // stores the result: F32 is copied, BF16 is rounded
+     ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
+ 
++#if defined(__AVX2__)
++    if (type == GGML_TYPE_Q6_K && dst->type == GGML_TYPE_F32 && ir1_end-ir1_start >= 2 &&
++        ir1_end-ir1_start <= 16 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q6"))) {
++        for (int64_t first = ir0_start; first < ir0_end; first += 16) {
++            for (int64_t ir1 = ir1_start; ir1 < ir1_end; ir1 += 2) {
++                const struct mmid_row_mapping ma = MMID_MATRIX_ROW(cur_a,ir1);
++                const char * y0 = (const char *)wdata + ((src1_cont || src1->type != vec_dot_type) ?
++                    ((ma.i1 % ne11) + ma.i2*ne11)*row_size : (ma.i1 % ne11)*nb11+ma.i2*nb12);
++                float * d0 = (float *)((char *)dst->data + ma.i1*nb1+ma.i2*nb2);
++                const bool paired = ir1+1 < ir1_end;
++                const struct mmid_row_mapping mb = paired ? MMID_MATRIX_ROW(cur_a,ir1+1) : ma;
++                const char * y1 = (const char *)wdata + ((src1_cont || src1->type != vec_dot_type) ?
++                    ((mb.i1 % ne11) + mb.i2*ne11)*row_size : (mb.i1 % ne11)*nb11+mb.i2*nb12);
++                float * d1 = (float *)((char *)dst->data + mb.i1*nb1+mb.i2*nb2);
++                for (int64_t row = first; row < MIN(first+16,ir0_end); ++row) {
++                    const char * x = src0_cur+row*nb01;
++                    if (paired) ggml_vec_dot_q6_K_q8_K_pair(ne00,d0+row,d1+row,x,y0,y1);
++                    else vec_dot(ne00,d0+row,0,x,0,y0,0,1);
++                }
++            }
++        }
++        return;
++    }
++#endif
++
+     const int64_t blck_0 = 16;
+     const int64_t blck_1 = 16;
+ 
+diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
+index a3059af..dc2624e 100644
+--- a/ggml/src/ggml-cpu/quants.h
++++ b/ggml/src/ggml-cpu/quants.h
+@@ -56,6 +56,9 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+ void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+ void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
++#if defined(__AVX2__)
++void ggml_vec_dot_q6_K_q8_K_pair(int n, float * s0, float * s1, const void * x, const void * y0, const void * y1);
++#endif
+ void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+ 
+ void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
+diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
+index 6624398..2c88e10 100644
+--- a/ggml/src/ggml-cpu/repack.cpp
++++ b/ggml/src/ggml-cpu/repack.cpp
+@@ -12,6 +12,7 @@
+ #include "arch-fallback.h"
+ 
+ #include <cmath>
++#include <type_traits>
+ #include <cstring>
+ #include <cassert>
+ #include <cstdio>  // for GGML_ASSERT
+@@ -4633,6 +4634,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+         GGML_ASSERT(src1_ptr + src1_col_stride * nrows <= (const char *) params->wdata + params->wsize);
+ 
++        if (nrows > 1 && nrows <= 16 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM]) {
++            // Run the same GEMV quantization and accumulation per token with
++            // a weight tile small enough to stay in private CPU cache.
++            const int64_t tile = std::max<int64_t>(NB_COLS, int64_t(96*1024 / nb01 / NB_COLS)*NB_COLS);
++            for (int64_t col = src0_start; col < src0_end; col += tile) {
++                const int64_t width = std::min(tile, src0_end-col);
++                for (int64_t iter = 0; iter < nrows; ++iter) {
++#if defined(__AVX2__)
++                    if constexpr (std::is_same_v<BLOC_TYPE,block_q4_K> && INTER_SIZE == 8 && NB_COLS == 8 && PARAM_TYPE == GGML_TYPE_Q8_K) {
++                        if (iter+1 < nrows && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q4"))) {
++                            ggml_gemv_q4_K_8x8_pair(ne00,
++                                (float *)(dst_ptr+iter*nb1)+col,(float *)(dst_ptr+(iter+1)*nb1)+col,
++                                src0_ptr+col*nb01,src1_ptr+iter*src1_col_stride,src1_ptr+(iter+1)*src1_col_stride,width);
++                            ++iter;
++                            continue;
++                        }
++                    }
++#endif
++                    gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00,
++                        (float *)(dst_ptr + iter*nb1) + col, ne01,
++                        src0_ptr+col*nb01, src1_ptr+iter*src1_col_stride, 1, width);
++                }
++            }
++            return;
++        }
++
+         // If there are more than three rows in src1, use gemm; otherwise, use gemv.
+         if (nrows > 3) {
+             gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, (float *) (dst_ptr) + src0_start, nb1 / nb0,
+@@ -4693,12 +4720,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+             char * data_ptr  = (char *) src1->data + i12 * nb12;
+             char * wdata_ptr = wdata + i12 * nbw2;
+ 
+-            for (int64_t i11 = ith * 4; i11 < ne11 - ne11 % 4; i11 += nth * 4) {
++            const bool verify = ne11 > 1 && ne11 <= 16 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM];
++            for (int64_t i11 = ith * 4; !verify && i11 < ne11 - ne11 % 4; i11 += nth * 4) {
+                 ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
+                                                             (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
+             }
+ 
+-            const int64_t i11_processed = ne11 - ne11 % 4;
++            const int64_t i11_processed = verify ? 0 : ne11 - ne11 % 4;
+             for (int64_t i11 = i11_processed + ith; i11 < ne11; i11 += nth) {
+                 from_float((float *) (data_ptr + i11 * nb11), (void *) (wdata_ptr + i11 * nbw1), ne10);
+             }
+@@ -4909,6 +4937,20 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+ 
+                 const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
+ 
++#if defined(__AVX2__)
++                if constexpr (std::is_same_v<BLOC_TYPE,block_q4_K> && INTER_SIZE == 8 && NB_COLS == 8 && PARAM_TYPE == GGML_TYPE_Q8_K) {
++                    if (ir1+1 < nr1 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q4"))) {
++                        const struct mmid_row_mapping next = MMID_MATRIX_ROW(cur_a,ir1+1);
++                        const auto * y1 = (const char *)wdata + (next.i1 % ne11)*nbw1 + next.i2*nbw2;
++                        ggml_gemv_q4_K_8x8_pair(ne00,
++                            (float *)((char *)dst->data+i1*nb1+i2*nb2)+src0_cur_start,
++                            (float *)((char *)dst->data+next.i1*nb1+next.i2*nb2)+src0_cur_start,
++                            src0_cur+src0_cur_start*nb01,src1_col,y1,src0_cur_end-src0_cur_start);
++                        ++ir1;
++                        continue;
++                    }
++                }
++#endif
+                 gemv<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(
+                     ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
+                     src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
+diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
+index fc6715c..9f6ce8a 100644
+--- a/ggml/src/ggml-cpu/repack.h
++++ b/ggml/src/ggml-cpu/repack.h
+@@ -153,6 +153,9 @@ void ggml_gemv_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
+ void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q4_K_8x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
++#if defined(__AVX2__)
++void ggml_gemv_q4_K_8x8_pair(int n, float * s0, float * s1, const void * x, const void * y0, const void * y1, int nc);
++#endif
+ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q5_K_8x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+ void ggml_gemv_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
+diff --git a/ggml/src/ggml-cpu/tiled/tiled.cpp b/ggml/src/ggml-cpu/tiled/tiled.cpp
+index 16465ac..d6e3965 100644
+--- a/ggml/src/ggml-cpu/tiled/tiled.cpp
++++ b/ggml/src/ggml-cpu/tiled/tiled.cpp
+@@ -1242,7 +1242,7 @@ bool ggml_compute_forward_mul_mat_id_tiled(
+         return false;
+     }
+     // profitability is per expert: the rows routed to this expert
+-    if (!ggml_tiled_min_batch(cne1)) {
++    if ((cne1 <= 16 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM]) || !ggml_tiled_min_batch(cne1)) {
+         return false;
+     }
+     return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
+diff --git a/ggml/src/ggml-cpu/vec.cpp b/ggml/src/ggml-cpu/vec.cpp
+index 8bd7067..2f1fa15 100644
+--- a/ggml/src/ggml-cpu/vec.cpp
++++ b/ggml/src/ggml-cpu/vec.cpp
+@@ -134,6 +134,27 @@ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * G
+     *s = sumf;
+ }
+ 
++#if defined(__AVX2__) && !defined(__AVX512F__)
++void ggml_vec_dot_f32_pair(int n, float * s0, float * s1, const float * x, const float * y0, const float * y1) {
++    const int np = n & ~(GGML_F32_STEP-1);
++    GGML_F32_VEC a[GGML_F32_ARR] = {GGML_F32_VEC_ZERO};
++    GGML_F32_VEC b[GGML_F32_ARR] = {GGML_F32_VEC_ZERO};
++    for (int i=0;i<np;i+=GGML_F32_STEP) {
++        for(int j=0;j<GGML_F32_ARR;++j) {
++            const int at=i+j*GGML_F32_EPR;
++            const GGML_F32_VEC w=GGML_F32_VEC_LOAD(x+at);
++            a[j]=GGML_F32_VEC_FMA(a[j],w,GGML_F32_VEC_LOAD(y0+at));
++            b[j]=GGML_F32_VEC_FMA(b[j],w,GGML_F32_VEC_LOAD(y1+at));
++        }
++    }
++    float r0=0,r1=0;
++    GGML_F32_VEC_REDUCE(r0,a);
++    GGML_F32_VEC_REDUCE(r1,b);
++    for(int i=np;i<n;++i){r0+=x[i]*y0[i];r1+=x[i]*y1[i];}
++    *s0=r0;*s1=r1;
++}
++#endif
++
+ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc) {
+     assert(nrc == 1);
+     GGML_UNUSED(nrc);
+diff --git a/ggml/src/ggml-cpu/vec.h b/ggml/src/ggml-cpu/vec.h
+index ad975d5..aa47253 100644
+--- a/ggml/src/ggml-cpu/vec.h
++++ b/ggml/src/ggml-cpu/vec.h
+@@ -67,6 +67,9 @@ extern ggml_fp16_t ggml_table_gelu_quick_f16[1 << 16];
+ // fundamental operations
+ //
+ 
++#if defined(__AVX2__) && !defined(__AVX512F__)
++void ggml_vec_dot_f32_pair(int n, float * s0, float * s1, const float * x, const float * y0, const float * y1);
++#endif
+ void ggml_vec_dot_f32(int n, float * GGML_RESTRICT s, size_t bs, const float * GGML_RESTRICT x, size_t bx, const float * GGML_RESTRICT y, size_t by, int nrc);
+ void ggml_vec_dot_bf16(int n, float * GGML_RESTRICT s, size_t bs, ggml_bf16_t * GGML_RESTRICT x, size_t bx, ggml_bf16_t * GGML_RESTRICT y, size_t by, int nrc);
+ void ggml_vec_dot_f16(int n, float * GGML_RESTRICT s, size_t bs, ggml_fp16_t * GGML_RESTRICT x, size_t bx, ggml_fp16_t * GGML_RESTRICT y, size_t by, int nrc);
+diff --git a/include/llama.h b/include/llama.h
+index a827f52..7679320 100644
+--- a/include/llama.h
++++ b/include/llama.h
+@@ -1210,6 +1210,9 @@ extern "C" {
+     LLAMA_API float * llama_get_embeddings_nextn_ith(struct llama_context * ctx, int32_t i);
+ 
+     // Set whether the context outputs the input embeddings of a specific layer
++    // Use single-token-equivalent CPU matrix arithmetic for a target verification batch.
++    // The caller enables this only while verifying proposals, and disables it for prompt evaluation.
++    LLAMA_API void llama_set_exact_verification(struct llama_context * ctx, bool enable);
+     LLAMA_API void llama_set_embeddings_layer_inp(struct llama_context * ctx, uint32_t lid, bool value);
+ 
+     // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
+diff --git a/src/llama-context.cpp b/src/llama-context.cpp
+index 454d4fe..1f2129e 100644
+--- a/src/llama-context.cpp
++++ b/src/llama-context.cpp
+@@ -3467,6 +3467,16 @@ ggml_status llama_context::graph_compute(
+         set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
+     }
+ 
++    if (exact_verification_used) {
++        const int n_nodes = ggml_graph_n_nodes(gf);
++        for (int i = 0; i < n_nodes; ++i) {
++            ggml_tensor * node = ggml_graph_node(gf, i);
++            if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
++                node->op_params[GGML_MUL_MAT_VERIFY_PARAM] = exact_verification;
++            }
++        }
++    }
++
+     copy_experts.reset();
+ 
+     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+@@ -5177,6 +5187,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
+     return ctx->supports_embd_row();
+ }
+ 
++void llama_set_exact_verification(llama_context * ctx, bool enable) {
++    ctx->set_exact_verification(enable);
++}
++
+ void llama_set_embeddings_layer_inp(llama_context * ctx, uint32_t lid, bool value) {
+     ctx->set_embeddings_layer_inp(lid, value);
+ }
+diff --git a/src/llama-context.h b/src/llama-context.h
+index 6d96a34..375bb3b 100644
+--- a/src/llama-context.h
++++ b/src/llama-context.h
+@@ -125,6 +125,10 @@ struct llama_context {
+ 
+     void set_embeddings (bool value);
+     void set_embeddings_nextn(bool value, bool masked);
++    void set_exact_verification(bool enable) {
++        exact_verification = enable;
++        exact_verification_used |= enable;
++    }
+     void set_embeddings_layer_inp(uint32_t lid, bool enable);
+     void set_embeddings_layer_inp_dev(bool value);
+     bool set_embeddings_layer_inp_attn(bool value);
+@@ -545,4 +549,7 @@ private:
+     mutable int32_t n_eval   = 0; // number of eval calls
+ 
+     mutable int32_t n_reused = 0; // number of times the previous graph was reused
++
++    bool exact_verification = false;
++    bool exact_verification_used = false;
+ };
+diff --git a/src/models/eagle3.cpp b/src/models/eagle3.cpp
+index cecc04e..c994425 100644
+--- a/src/models/eagle3.cpp
++++ b/src/models/eagle3.cpp
+@@ -39,7 +39,7 @@ void llama_model_eagle3::load_arch_tensors(llama_model_loader &) {
+     LLAMA_LOAD_LOCALS;
+ 
+     const int64_t n_embd_inp = hparams.n_embd_inp_enc();
+-    const int64_t n_embd_attn_input = 2 * n_embd;
++    const int64_t n_embd_tgt = n_embd_inp / 3;
+ 
+     // Get vocab size from the d2t tensor in the GGUF file (optional - only needed if eagle3 has different vocab_size than target)
+     // d2t: draft to target vocabulary mapping
+@@ -68,9 +68,10 @@ void llama_model_eagle3::load_arch_tensors(llama_model_loader &) {
+ 
+     // Token embeddings (optional - Llama 3.3 70B EAGLE3 has its own)
+     const struct ggml_tensor * tok_embd_meta = ml->get_tensor_meta(tn(LLM_TENSOR_TOKEN_EMBD, "weight").str().c_str());
++    const int64_t token_width = tok_embd_meta ? tok_embd_meta->ne[0] : n_embd_tgt;
+     if (tok_embd_meta) {
+         const int64_t n_target_vocab = tok_embd_meta->ne[1];
+-        tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {n_embd, n_target_vocab}, 0);
++        tok_embd = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), {token_width, n_target_vocab}, 0);
+         LLAMA_LOG_INFO("%s: EAGLE3 using its own token_embd (vocab = %lld)\n", __func__, (long long)n_target_vocab);
+     }
+ 
+@@ -78,16 +79,16 @@ void llama_model_eagle3::load_arch_tensors(llama_model_loader &) {
+     for (int i = 0; i < n_layer; ++i) {
+         auto & layer = layers[i];
+ 
+-        // input_layernorm: applied to token embeddings
+-        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {n_embd}, 0);
++        const int64_t input_width = i == 0 ? token_width + n_embd : n_embd;
++        layer.attn_norm = create_tensor(tn(LLM_TENSOR_ATTN_NORM, "weight", i), {i == 0 ? token_width : n_embd}, 0);
++        if (i == 0) {
++            layer.attn_norm_2 = create_tensor(tn(LLM_TENSOR_ATTN_NORM_2, "weight", i), {n_embd}, 0);
++        }
+ 
+-        // eagle3 specific: hidden_norm applied to fused target features
+-        layer.attn_norm_2 = create_tensor(tn(LLM_TENSOR_ATTN_NORM_2, "weight", i), {n_embd}, 0);
+-
+-        // Attention takes input_embeds_normed + fused_target_normed as input
+-        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {n_embd_attn_input, n_embd_head_k * n_head}, 0);
+-        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {n_embd_attn_input, n_embd_k_gqa}, 0);
+-        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {n_embd_attn_input, n_embd_v_gqa}, 0);
++        // Only the first layer combines target token embeddings and fused features.
++        layer.wq = create_tensor(tn(LLM_TENSOR_ATTN_Q,   "weight", i), {input_width, n_embd_head_k * n_head}, 0);
++        layer.wk = create_tensor(tn(LLM_TENSOR_ATTN_K,   "weight", i), {input_width, n_embd_k_gqa}, 0);
++        layer.wv = create_tensor(tn(LLM_TENSOR_ATTN_V,   "weight", i), {input_width, n_embd_v_gqa}, 0);
+         layer.wo = create_tensor(tn(LLM_TENSOR_ATTN_OUT, "weight", i), {n_embd_head_k * n_head, n_embd}, 0);
+ 
+         layer.ffn_norm = create_tensor(tn(LLM_TENSOR_FFN_NORM, "weight", i), {n_embd}, 0);
+@@ -153,7 +154,7 @@ llama_model_eagle3::graph<false>::graph(const llm_graph_params & params) : llm_g
+     const int64_t n_embd_head = hparams.n_embd_head_v();
+ 
+     GGML_ASSERT(n_embd_head == hparams.n_embd_head_k());
+-    GGML_ASSERT(n_layer == 1);  // eagle3 has only one decoder layer
++    GGML_ASSERT(n_layer >= 1);
+ 
+     ggml_tensor * cur;
+     ggml_tensor * inpL;
+@@ -195,30 +196,16 @@ llama_model_eagle3::graph<false>::graph(const llm_graph_params & params) : llm_g
+ 
+     const float kq_scale = 1.0f/sqrtf(float(n_embd_head));
+ 
+-    // Single decoder layer (il = 0)
+-    const int il = 0;
+-    {
+-        // Apply input_layernorm to the token embeddings
+-        ggml_tensor * embd_norm = build_norm(inp_embd,
+-                model.layers[il].attn_norm, NULL,
+-                LLM_NORM_RMS, il);
+-        cb(embd_norm, "embd_norm", il);
+-
+-        // Apply hidden_norm to inp_g
+-        ggml_tensor * g_norm = build_norm(inp_g,
+-                model.layers[il].attn_norm_2, NULL,
+-                LLM_NORM_RMS, -1);
+-        cb(g_norm, "g_norm", il);
+-
+-        // norm_before_residual: determines what goes into the residual connection (compatible with Readhat eagle3 speculator model)
+-        // - false (default): use raw inp_g for residual
+-        // - true: use normalized g_norm for residual
+-        // inpL is the concatenated input (normalized inp_embd + normalized inp_g)
+-        ggml_tensor * inpSA = hparams.norm_before_residual ? g_norm : inpL;
+-
+-        // Concatenate normalized inp_embd and normalized inp_g
+-        cur = ggml_concat(ctx0, embd_norm, g_norm, il);
+-        cb(cur, "concat_embd", il);
++    for (int il = 0; il < n_layer; ++il) {
++        ggml_tensor * inpSA = inpL;
++        if (il == 0) {
++            ggml_tensor * embd_norm = build_norm(inp_embd, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
++            ggml_tensor * g_norm = build_norm(inp_g, model.layers[il].attn_norm_2, nullptr, LLM_NORM_RMS, il);
++            inpSA = hparams.norm_before_residual ? g_norm : inpL;
++            cur = ggml_concat(ctx0, embd_norm, g_norm, 0);
++        } else {
++            cur = build_norm(inpL, model.layers[il].attn_norm, nullptr, LLM_NORM_RMS, il);
++        }
+ 
+         // Self-attention with concatenated input
+         ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur);
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+index f485d91..fe96fc5 100644
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -6,6 +6,7 @@
+ #include <algorithm>
+ #include <cinttypes>
+ #include <cstring>
++#include <cstdlib>
+ 
+ // bad metadata must be catchable: GGML_ASSERT aborts the whole process
+ static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
+@@ -728,7 +729,29 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cb(cur, "result_norm", -1);
+     res->t_embd = cur;
+ 
+-    cur = build_lora_mm(model.output, cur);
++    // Only draft logits may be screened. Target verification retains the
++    // entire vocabulary and the original target weights. The experimental
++    // prefix is a generic tokenizer-ID heuristic; the quality gate measures
++    // its actual benefit, including rejected drafts.
++    int64_t draft_vocab = model.output->ne[1];
++    if (const char * value = std::getenv("HYPERDRIVE_MTP_VOCAB")) {
++        char * end = nullptr;
++        const long requested = std::strtol(value, &end, 10);
++        if (end != value && *end == '\0' && requested > 0 && requested % 32 == 0) {
++            draft_vocab = std::min<int64_t>(draft_vocab, requested);
++        }
++    }
++    if (draft_vocab < model.output->ne[1]) {
++        const int64_t vocab = model.output->ne[1];
++        ggml_tensor * head = ggml_view_2d(ctx0, model.output, model.output->ne[0],
++                draft_vocab, model.output->nb[1], 0);
++        cur = build_lora_mm(head, cur);
++        ggml_tensor * omitted = ggml_fill(ctx0,
++                ggml_new_tensor_2d(ctx0, GGML_TYPE_F32, vocab - draft_vocab, cur->ne[1]), -INFINITY);
++        cur = ggml_concat(ctx0, cur, omitted, 0);
++    } else {
++        cur = build_lora_mm(model.output, cur);
++    }
+     cb(cur, "result_output", -1);
+     res->t_logits = cur;
+ }
+diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
+index 7907794..dca403f 100644
+--- a/tools/server/server-context.cpp
++++ b/tools/server/server-context.cpp
+@@ -5088,18 +5088,23 @@ private:
+         }
+ 
+         bool has_output = false;
++        bool exact_verification = spec && params_base.n_parallel == 1 && batch.view.size() > 1 &&
++                batch.view.size() <= 16 && std::getenv("HYPERDRIVE_EXACT_VERIFY");
+         for (int i = off; i < off + batch.view.size(); ++i) {
+             has_output |= batch.tokens[i].output;
++            exact_verification &= !batch.tokens[i].is_prompt;
+         }
+ 
+         // yield to the queue, so we can still handle metrics tasks while decoding
+         // note: the sync is done here too, so that the wait is also covered by the yield
+         int ret = 0;
+         queue_tasks.yield_to_queue([&]() {
++            llama_set_exact_verification(ctx_tgt, exact_verification);
+             ret = llama_process(ctx_tgt, LLAMA_PROCESS_TYPE_DECODE, batch.view.get());
+-            if (ret == 0 && has_output) {
++            if (ret == 0 && (has_output || exact_verification)) {
+                 llama_synchronize(ctx_tgt);
+             }
++            llama_set_exact_verification(ctx_tgt, false);
+         });
+ 
+         if (ret != 0) {
