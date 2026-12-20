@@ -1,0 +1,42 @@
+[
+  {
+    "label": "plain-long",
+    "status": "done",
+    "context": 1048576,
+    "usage": {
+      "completion_tokens": 16,
+      "prompt_tokens": 2200,
+      "total_tokens": 2216,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "exact_message": true,
+    "seconds": 109.39653006009758,
+    "message": {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "The user is asking for a short summary of the provided material. The provided material"
+    }
+  },
+  {
+    "label": "safe-hybrid-long",
+    "status": "done",
+    "context": 1048576,
+    "usage": {
+      "completion_tokens": 16,
+      "prompt_tokens": 2200,
+      "total_tokens": 2216,
+      "prompt_tokens_details": {
+        "cached_tokens": 0
+      }
+    },
+    "exact_message": true,
+    "seconds": 132.24900269997306,
+    "message": {
+      "role": "assistant",
+      "content": "",
+      "reasoning_content": "The user is asking for a short summary of the provided material. The provided material"
+    }
+  }
+]
