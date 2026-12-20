@@ -1060,6 +1060,25 @@ def context_plan(record, requested, ram_setting, vram_setting):
             "devices": devices, "estimate": estimate, "argv": adjusted}
 
 
+def context_plan_for_start(record, requested, ram_setting, vram_setting):
+    plan = context_plan(record, requested, ram_setting, vram_setting)
+    if requested != "auto" or plan["context"] >= plan["native_context"]:
+        return plan
+    # Context estimation may overlap teardown of a previous inference worker.
+    # Recheck a material increase in available RAM before committing to the
+    # smaller automatic context. Explicit context limits remain authoritative.
+    original_available = plan["memory"]["available_mib"]
+    threshold_mib = max(512, plan["memory"]["total_mib"] // 100)
+    deadline = time.monotonic() + 6
+    while True:
+        if available_ram() >= original_available + threshold_mib:
+            refreshed = context_plan(record, requested, ram_setting, vram_setting)
+            return refreshed if refreshed["context"] > plan["context"] else plan
+        if time.monotonic() >= deadline:
+            return plan
+        time.sleep(1)
+
+
 def plan_fits_now(plan, binary):
     if available_ram() < plan["estimate"]["host_mib"] + plan["ram_reserve_mib"]:
         return False
@@ -2177,7 +2196,7 @@ def serve():
 
     for record in profiles:
         try:
-            plan = context_plan(record, requested, ram_setting, vram_setting)
+            plan = context_plan_for_start(record, requested, ram_setting, vram_setting)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"Context planning failed for {record['profile'].get('backend')}: {exc}", flush=True)
             continue

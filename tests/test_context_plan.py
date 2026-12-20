@@ -141,6 +141,26 @@ class ContextTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "counters reset"):
             delta(after, before)
 
+    def test_automatic_context_replans_after_previous_worker_releases_memory(self):
+        small = {"context": 593920, "native_context": 1048576,
+                 "memory": {"available_mib": 47731, "total_mib": 64108}}
+        full = {"context": 1048576, "native_context": 1048576,
+                "memory": {"available_mib": 62401, "total_mib": 64108}}
+        with patch.object(time, "monotonic", return_value=0):
+            from unittest.mock import Mock
+            planner = Mock(side_effect=[small, full])
+            scope = functions("context_plan_for_start", context_plan=planner,
+                              available_ram=lambda: 62401)
+            result = scope["context_plan_for_start"]({}, "auto", "auto", "auto")
+            self.assertEqual(result, full)
+            self.assertEqual(planner.call_count, 2)
+
+    def test_explicit_context_does_not_wait_for_memory_recovery(self):
+        plan = {"context": 32768, "native_context": 1048576}
+        scope = functions("context_plan_for_start", context_plan=lambda *args: plan,
+                          available_ram=lambda: self.fail("explicit context should not be re-planned"))
+        self.assertEqual(scope["context_plan_for_start"]({}, 32768, "auto", "auto"), plan)
+
     def test_memory_change_between_plan_and_load_refuses_the_stale_plan(self):
         scope = functions("plan_fits_now", available_ram=lambda: 42000,
                           device_memory=lambda _: {})
