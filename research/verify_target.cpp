@@ -11,6 +11,12 @@
 #include <iterator>
 #include <map>
 #include <vector>
+#ifdef HYPERDRIVE_LOGIT_SHA256
+#include <iomanip>
+#include <memory>
+#include <openssl/evp.h>
+#include <sstream>
+#endif
 namespace fs = std::filesystem;
 struct Score {
     int token;
@@ -75,6 +81,11 @@ int main(int argc, char **argv) {
             llama_memory_clear(llama_get_memory(ctx), true);
             decode(prefix, 0, n, 0, false);
             std::vector<Score> result;
+#ifdef HYPERDRIVE_LOGIT_SHA256
+            std::unique_ptr<EVP_MD_CTX, decltype(&EVP_MD_CTX_free)> digest(EVP_MD_CTX_new(), EVP_MD_CTX_free);
+            if (!digest || EVP_DigestInit_ex(digest.get(), EVP_sha256(), nullptr) != 1)
+                throw std::runtime_error("logit digest initialization failed");
+#endif
             double took = 0;
             float max_logit_error = 0;
             size_t different_logits = 0;
@@ -89,6 +100,10 @@ int main(int argc, char **argv) {
                     std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
                 for (int i = 0; i < count; ++i) {
                     auto *logits = llama_get_logits_ith(ctx, i);
+#ifdef HYPERDRIVE_LOGIT_SHA256
+                    if (EVP_DigestUpdate(digest.get(), logits, nv * sizeof(float)) != 1)
+                        throw std::runtime_error("logit digest update failed");
+#endif
                     float *reference = reference_logits.data() + size_t(offset + i) * nv;
                     if (group == 1) {
                         std::copy(logits, logits + nv, reference);
@@ -134,7 +149,18 @@ int main(int argc, char **argv) {
                       << ",\"argmax_mismatches\":" << mismatches << ",\"first_mismatch\":" << first
                       << ",\"max_reference_margin\":" << maxmargin
                       << ",\"different_logits\":" << different_logits
-                      << ",\"max_logit_error\":" << max_logit_error << "}" << std::endl;
+                      << ",\"max_logit_error\":" << max_logit_error;
+#ifdef HYPERDRIVE_LOGIT_SHA256
+            unsigned char hash[EVP_MAX_MD_SIZE];
+            unsigned int hash_size = 0;
+            if (EVP_DigestFinal_ex(digest.get(), hash, &hash_size) != 1)
+                throw std::runtime_error("logit digest finalization failed");
+            std::ostringstream hex;
+            for (unsigned int i = 0; i < hash_size; ++i)
+                hex << std::setw(2) << std::setfill('0') << std::hex << int(hash[i]);
+            std::cout << ",\"logit_sha256\":\"" << hex.str() << "\"";
+#endif
+            std::cout << "}" << std::endl;
         }
     }
     llama_batch_free(b);
