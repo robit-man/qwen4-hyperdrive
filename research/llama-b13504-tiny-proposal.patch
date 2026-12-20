@@ -1,0 +1,237 @@
+diff --git a/common/speculative.cpp b/common/speculative.cpp
+--- a/common/speculative.cpp
++++ b/common/speculative.cpp
+@@ -1,4 +1,5 @@
+ #include "speculative.h"
++#include "tiny-proposal.h"
+ 
+ #include "common.h"
+ #include "ggml.h"
+@@ -2021,6 +2022,7 @@
+     // target h rows on the device (llama_set_embeddings_nextn_dev): the catch-up in process() reads row k - 1 of the last
+     // target decode in place, and row n_batch_tgt + seq_id for the first token of seq_id, uploaded from pending_h
+     // pending_h stays on the host: process() and accept() fetch it before the next target decode overwrites the rows
++    std::unique_ptr<hyperdrive_tiny_proposal> tiny;
+     bool    dev_rows    = false;
+     int32_t n_batch_tgt = 0;
+     std::vector<int32_t> verify_row0; // [n_seq] device row of the first verify row, see verify_h_rows
+@@ -2077,6 +2079,14 @@
+ 
+         is_mem_shared = llama_get_ctx_other(ctx_dft) == ctx_tgt;
+         chain_heads   = n_mtp_layers > 1 && !is_mem_shared;
++        if (const char * path = std::getenv("HYPERDRIVE_TINY_PROPOSAL")) {
++            if (is_mem_shared || chain_heads) {
++                throw std::runtime_error("compact proposal requires a detached single-head target");
++            }
++            tiny = std::make_unique<hyperdrive_tiny_proposal>(path, n_embd,
++                    llama_vocab_n_tokens(llama_model_get_vocab(llama_get_model(ctx_tgt))));
++            SPC_INF("%s", "using compact proposal head; full target verifies all tokens\n");
++        }
+ 
+         llama_set_embeddings_nextn(ctx_tgt, true, /*masked*/ is_mem_shared);
+         llama_set_embeddings_nextn(ctx_dft, true, /*masked*/ true);
+@@ -2104,7 +2114,7 @@
+         verify_row0.assign(n_seq, -1);
+ 
+         // shared memory and chained heads keep the host rows
+-        if (!is_mem_shared && !chain_heads) {
++        if (!is_mem_shared && !chain_heads && !tiny) {
+             dev_rows = llama_set_embeddings_nextn_dev(ctx_tgt, true) && llama_set_ctx_state_src(ctx_dft, ctx_tgt);
+             if (!dev_rows) {
+                 llama_set_ctx_state_src(ctx_dft, nullptr);
+@@ -2137,7 +2147,7 @@
+         common_sampler_reset(smpls[seq_id].get());
+ 
+         const int32_t N = (int32_t) prompt.size();
+-        if (N <= 0) {
++        if (N <= 0 || tiny) {
+             return;
+         }
+ 
+@@ -2185,7 +2195,7 @@
+         const size_t row_bytes = (size_t) n_embd * sizeof(float);
+ 
+         // if kv is shared with target (e.g Gemma4), then we can skip this catch-up decode
+-        if (!is_mem_shared) {
++        if (!is_mem_shared && !tiny) {
+             batch.clear();
+ 
+             // pair each token with the tgt embedding shifted right by one position, and
+@@ -2301,6 +2311,23 @@
+     }
+ 
+     void draft(common_speculative_draft_params_vec & dparams) override {
++        if (tiny) {
++            for (llama_seq_id seq_id = 0; seq_id < (llama_seq_id) n_seq; ++seq_id) {
++                auto & dp = dparams[seq_id];
++                if (!dp.drafting) continue;
++                dp.result_q = nullptr;
++                auto z = tiny->encode(pending_h[seq_id].data());
++                auto id = dp.id_last;
++                const int max_tokens = dp.n_max >= 0 ? std::min(dp.n_max, params.n_max) : params.n_max;
++                while ((int) dp.result->size() < max_tokens) {
++                    id = tiny->draft(z, id, params.p_min);
++                    if (id == LLAMA_TOKEN_NULL) break;
++                    dp.result->push_back(id);
++                }
++                if (dp.result->size() < (size_t) params.n_min) dp.result->clear();
++            }
++            return;
++        }
+         auto & ctx_dft = params.ctx_dft;
+ 
+         batch.clear();
+diff --git a/common/tiny-proposal.h b/common/tiny-proposal.h
+new file mode 100644
+--- /dev/null
++++ b/common/tiny-proposal.h
+@@ -0,0 +1,149 @@
++#pragma once
++
++#include "ggml-cpu.h"
++#include "ggml.h"
++#include "llama.h"
++
++#include <algorithm>
++#include <array>
++#include <cmath>
++#include <cstdint>
++#include <fstream>
++#include <stdexcept>
++#include <vector>
++
++// Research-only compact proposal. The native target sampler remains the
++// authority for every committed token, including rejected proposals.
++class hyperdrive_tiny_proposal {
++    struct matrix {
++        int columns = 0;
++        int rows = 0;
++        size_t row_size = 0;
++        std::vector<uint8_t> weights;
++        std::vector<float> bias;
++
++        void load(std::istream & input, int input_width, int output_width, bool has_bias) {
++            columns = input_width;
++            rows = output_width;
++            row_size = ggml_row_size(GGML_TYPE_Q8_0, columns);
++            weights.resize(row_size * rows);
++            input.read(reinterpret_cast<char *>(weights.data()), weights.size());
++            if (has_bias) {
++                bias.resize(rows);
++                input.read(reinterpret_cast<char *>(bias.data()), bias.size() * sizeof(float));
++            }
++            if (!input) {
++                throw std::runtime_error("truncated compact proposal matrix");
++            }
++        }
++
++        std::vector<float> multiply(const std::vector<float> & x) const {
++            const auto * traits = ggml_get_type_traits_cpu(GGML_TYPE_Q8_0);
++            const auto * activation = ggml_get_type_traits_cpu(traits->vec_dot_type);
++            std::vector<uint8_t> quantized(ggml_row_size(traits->vec_dot_type, columns));
++            activation->from_float(x.data(), quantized.data(), columns);
++            std::vector<float> result(rows);
++            for (int r = 0; r < rows; ++r) {
++                traits->vec_dot(columns, &result[r], 0, weights.data() + r * row_size,
++                        0, quantized.data(), 0, 1);
++                if (!bias.empty()) {
++                    result[r] += bias[r];
++                }
++            }
++            return result;
++        }
++
++        std::vector<float> embedding(int row) const {
++            std::vector<float> result(columns);
++            ggml_get_type_traits(GGML_TYPE_Q8_0)->to_float(weights.data() + row * row_size,
++                    result.data(), columns);
++            return result;
++        }
++    };
++
++    int width = 0;
++    int vocab = 0;
++    std::vector<llama_token> target_ids;
++    std::vector<int> token_map;
++    matrix encoder, embeddings, token, state, output;
++
++public:
++    hyperdrive_tiny_proposal(const char * path, int target_width, int target_vocab) {
++        std::ifstream input(path, std::ios::binary);
++        std::array<char, 4> magic{};
++        std::array<int32_t, 4> dimensions{};
++        input.read(magic.data(), magic.size());
++        input.read(reinterpret_cast<char *>(dimensions.data()), sizeof(dimensions));
++        width = dimensions[0];
++        const int hidden = dimensions[1];
++        const int embedding_width = dimensions[2];
++        vocab = dimensions[3];
++        if (!input || magic != std::array<char, 4>{'H','D','T','1'} || width != target_width ||
++                width % 128 != 0 || hidden <= 0 || hidden > 1024 || hidden % 32 != 0 ||
++                embedding_width != 64 || vocab <= 0 || vocab > target_vocab) {
++            throw std::runtime_error("invalid compact proposal dimensions");
++        }
++        target_ids.resize(vocab);
++        input.read(reinterpret_cast<char *>(target_ids.data()), vocab * sizeof(llama_token));
++        token_map.assign(target_vocab, vocab);
++        for (int i = 0; i < vocab; ++i) {
++            const auto id = target_ids[i];
++            if (id < 0 || id >= target_vocab || token_map[id] != vocab) {
++                throw std::runtime_error("invalid compact proposal vocabulary");
++            }
++            token_map[id] = i;
++        }
++        encoder.load(input, width, hidden, true);
++        embeddings.load(input, embedding_width, vocab + 1, false);
++        token.load(input, embedding_width, hidden, false);
++        state.load(input, hidden, hidden, true);
++        output.load(input, hidden, vocab + 1, true);
++        if (input.peek() != std::char_traits<char>::eof()) {
++            throw std::runtime_error("unexpected compact proposal trailing data");
++        }
++    }
++
++    std::vector<float> encode(const float * h) const {
++        std::vector<float> x(h, h + width);
++        for (int group = 0; group < 4; ++group) {
++            const int begin = group * (width / 4);
++            const int end = begin + width / 4;
++            double sum = 0;
++            for (int i = begin; i < end; ++i) {
++                sum += double(x[i]) * x[i];
++            }
++            const float scale = 1.0f / std::sqrt(float(sum / (width / 4)) + 1e-6f);
++            for (int i = begin; i < end; ++i) {
++                x[i] *= scale;
++            }
++        }
++        auto z = encoder.multiply(x);
++        for (float & value : z) {
++            value = std::tanh(value);
++        }
++        return z;
++    }
++
++    llama_token draft(std::vector<float> & z, llama_token id, float min_confidence) const {
++        const int mapped = id >= 0 && id < int(token_map.size()) ? token_map[id] : vocab;
++        auto prior = state.multiply(z);
++        const auto next = token.multiply(embeddings.embedding(mapped));
++        for (size_t i = 0; i < z.size(); ++i) {
++            z[i] = std::tanh(prior[i] + next[i]);
++        }
++        const auto logits = output.multiply(z);
++        const auto best = std::max_element(logits.begin(), logits.end());
++        const int chosen = int(best - logits.begin());
++        if (chosen == vocab || !std::isfinite(*best)) {
++            return LLAMA_TOKEN_NULL;
++        }
++        double total = 0;
++        for (const float logit : logits) {
++            total += std::exp(double(logit - *best));
++        }
++        if (!std::isfinite(total) || 1.0 / total < min_confidence) {
++            return LLAMA_TOKEN_NULL;
++        }
++        return target_ids[chosen];
++    }
++};
