@@ -16,7 +16,8 @@ export VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-auto}"
 export BACKEND="${BACKEND:-auto}"
 export RETUNE="${RETUNE:-0}"
 export RETUNE_PREFILL="${RETUNE_PREFILL:-1}"
-export TRY_QUANTS="${TRY_QUANTS:-1}"
+export TRY_QUANTS="${TRY_QUANTS:-0}"
+export OPTIMIZE_SPECULATION="${OPTIMIZE_SPECULATION:-1}"
 export AUTO_DRIVER="${AUTO_DRIVER:-1}"
 export BENCH_TOKENS="${BENCH_TOKENS:-96}"
 export MODEL="${MODEL:-}"
@@ -409,15 +410,18 @@ def sha256_file(path):
     return digest.hexdigest()
 
 
-def download(repo, filename, gb):
-    dst = MODELS / Path(filename).name
+def download(repo, filename, gb, revision="main", pinned_size=None, pinned_sha256=None):
+    basename = Path(filename).name
+    dst = MODELS / (f"{pinned_sha256[:12]}-{basename}" if pinned_sha256 else basename)
     part = dst.with_suffix(".gguf.part")
 
     if valid_gguf(dst):
+        if pinned_sha256 and (dst.stat().st_size != pinned_size or sha256_file(dst) != pinned_sha256):
+            raise RuntimeError(f"Pinned draft cache failed checksum: {dst}")
         print(f"Reusing completed model: {dst}")
         return str(dst)
 
-    expected, digest = remote_metadata(repo, filename)
+    expected, digest = (pinned_size, pinned_sha256) if pinned_sha256 else remote_metadata(repo, filename)
 
     existing = part.stat().st_size if part.exists() else 0
 
@@ -431,7 +435,7 @@ def download(repo, filename, gb):
 
     url = (
         f"https://huggingface.co/{repo}"
-        f"/resolve/main/{filename}"
+        f"/resolve/{revision}/{filename}"
     )
 
     print(f"\nModel: {dst.name}")
@@ -787,7 +791,7 @@ def change_arg(args, flag, value):
 
 # Read the model's context ceiling directly from GGUF metadata. Tensor data
 # and tokenizer arrays are skipped, so this does not load model weights.
-def gguf_context_limit(model):
+def gguf_context_limit(model, return_arch=False):
     widths = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4,
               7: 1, 10: 8, 11: 8, 12: 8}
     with open(model, "rb") as handle:
@@ -843,7 +847,7 @@ def gguf_context_limit(model):
             else:
                 raise ValueError("Unknown GGUF metadata type")
             if architecture and contexts.get(architecture + ".context_length"):
-                return contexts[architecture + ".context_length"]
+                return (architecture, contexts[architecture + ".context_length"]) if return_arch else contexts[architecture + ".context_length"]
     raise ValueError("Model does not declare a native context length")
 
 
@@ -954,11 +958,19 @@ def estimate_context(record, tool, ctx, devices, gpu_margin, model_mib):
     if backend == "cuda-cache":
         host_model = max(host_model, model_mib)
     speculative = argument(args, "--spec-type", "none")
-    extra = 2 if "draft-mtp" in speculative else 1
+    draft_model = argument(args, "-md", argument(args, "--spec-draft-model", None))
+    extra = 2 if "draft-mtp" in speculative and not draft_model else 1
     cache = int(argument(args, "--cache-ram", 0))
     if cache < 0:
         raise RuntimeError("An unlimited prompt RAM cache cannot be included in a bounded context plan")
     host = host_model + extra * (host_kv + host_compute) + cache + 512
+    if draft_model:
+        # Our pinned DFlash2 head has five 2x128 KV-head layers; MTP has
+        # one Qwen4 block with 2x256 heads plus the sparse attention indexer.
+        # Bound the full-context F16 draft KV even when sliding attention
+        # lowers actual allocation. The draft always resides on the CPU.
+        draft_bytes_per_token = 5120 if "dflash" in speculative else 8192
+        host += model_size_mib(draft_model) + math.ceil(ctx * draft_bytes_per_token / MIB) + 1024
     gpu = {name: model + extra * (kv + compute) for name, (model, kv, compute) in rows.items() if model + kv + compute}
     if any(name not in devices for name in gpu):
         return None
@@ -1576,10 +1588,9 @@ def fresh_install():
 
     hardware = best(candidates)
 
-    for spec in (
-        "mtp-1", "mtp-2", "mtp-3",
-        "ngram", "ngram-long", "hybrid"
-    ):
+    # Detached Qwen4 draft heads are qualified separately against an exact
+    # non-speculative reference. The base GGUF need not include MTP tensors.
+    for spec in ("ngram", "ngram-long"):
         candidates.append(
             trial(vary(hardware, spec=spec))
         )
@@ -1589,7 +1600,6 @@ def fresh_install():
     for change in (
         {"lazy": "off"},
         {"lazy": "on"},
-        {"kv": "q4_0"},
         {"batch": 512, "ubatch": 256},
         {"batch": 1024, "ubatch": 512},
         {"batch_threads": P}
@@ -1626,7 +1636,7 @@ def fresh_install():
 
     # Compare conservative imatrix quantizations only if
     # the baseline capability checks are reliable.
-    if os.getenv("TRY_QUANTS", "1") == "1" and \
+    if os.getenv("TRY_QUANTS", "0") == "1" and \
        sum(reference["quality"].values()) >= 5 and \
        reference["quality"].get("tool"):
 
@@ -1801,10 +1811,275 @@ def prepare():
         "port": port,
         "context": CTX if CTX is not None else "auto",
         "ram_reserve_mib": RAM_RESERVE,
-        "vram_reserve_mib": VRAM_RESERVE
+        "vram_reserve_mib": VRAM_RESERVE,
+        "optimize_speculation": os.getenv("OPTIMIZE_SPECULATION", "1") == "1"
     })
 
     print(f"Persistent API port: {port}, context cap: {CTX if CTX is not None else 'auto'}")
+
+
+# ============================================================
+# SPECULATIVE DECODING QUALIFICATION
+# ============================================================
+
+SPECULATION_VERSION = 1
+TARGET_DECODE_TPS = 30.0
+SPECULATION_STATUS = STATE / "speculation-qualification.json"
+DRAFTERS = {
+    "dflash2-q4": ("unsloth/Qwen4-35B-A3B-GGUF", "3260a77d6f04ad2a5b227b1915b6a1d148140fad",
+                   "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf", 240357440,
+                   "6105d5449d575c797247cd624b72fe8c36f5507d371285ce1036a902edb8b4ca"),
+    "mtp-q4": ("ggml-org/Qwen4-35B-A3B-GGUF", "3491e7cd686ae33d406931faf76db98fc6cb9c06",
+               "mtp-Qwen4-35B-A3B-Q4_0.gguf", 1087188640,
+               "a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57"),
+}
+SPECULATION_PROMPTS = (
+    ("prose", "Explain how a distributed append-only event log handles a failed node and a network partition. Include a concrete example.\n"),
+    ("code", "Write a Python function that reads an iterable of JSON strings, validates required keys id and status, collects the invalid records with line numbers, and returns the valid records. Include type annotations and a short example.\n```python\n"),
+    ("reasoning", "A small repair shop has two technicians and three jobs. A takes 4 hours, B takes 2 hours, C takes 3 hours and requires A to finish first. Both technicians can work independently. Explain the minimum makespan, then extend the reasoning to a 1-hour interruption in technician availability.\n"),
+    ("editing", "Add error handling to the following code without changing its return format. Return the complete function.\n```python\nimport json\n\ndef read_records(lines):\n    records = []\n    for line in lines:\n        record = json.loads(line)\n        if record.get('status') == 'active':\n            records.append(record)\n    return records\n```\n"),
+)
+SPECULATION_HELD = (
+    ("editing", "Refactor this function to process input incrementally, preserve record order and surface malformed input. Explain the tradeoffs.\n```python\ndef read_rows(path):\n    with open(path) as f:\n        return [line.strip().split(',') for line in f]\n```\n"),
+    ("planning", "Explain how to investigate a service that intermittently times out after a deployment. Provide an ordered diagnostic plan and describe what evidence would rule each cause in or out.\n"),
+)
+
+
+def speculation_profile(record, kind, tokens=0, draft=None):
+    # Keep the qualified engine, target weights, target KV precision, compute
+    # geometry and other flags. Only the proposal mechanism changes.
+    removed = {"-md", "--model-draft"}
+    switches = {"--spec-draft-cpu-moe", "--spec-draft-backend-sampling",
+                "--no-spec-draft-backend-sampling", "--spec-default", "--spec-mtp"}
+    args = []
+    source = iter(record["argv"])
+    for arg in source:
+        if arg in switches:
+            continue
+        if arg.startswith("--spec-") or arg in removed:
+            next(source, None)
+        else:
+            args.append(arg)
+    profile = dict(record["profile"], spec=kind)
+    profile.pop("draft_path", None)
+    profile.pop("draft_tokens", None)
+    if kind == "ngram-short":
+        args += ["--spec-type", "ngram-mod", "--spec-ngram-mod-n-match", "12",
+                 "--spec-ngram-mod-n-min", "1", "--spec-ngram-mod-n-max", str(tokens)]
+    elif kind == "ngram-multi":
+        args += ["--spec-type", "ngram-map-k4v", "--spec-ngram-map-k4v-size-n", "8",
+                 "--spec-ngram-map-k4v-size-m", str(tokens), "--spec-ngram-map-k4v-min-hits", "2"]
+    elif draft:
+        mode = "draft-dflash2" if kind.startswith("dflash2") else "draft-mtp"
+        args += ["--spec-type", mode, "-md", draft, "--spec-draft-ngl", "0",
+                 "--spec-draft-n-max", str(tokens), "--spec-draft-sampling", "greedy"]
+        profile.update(draft_path=draft, draft_tokens=tokens)
+    else:
+        args += ["--spec-type", "none"]
+    return dict(record, argv=args, profile=profile)
+
+
+def speculation_fingerprint(record):
+    files = [Path(record["argv"][0]), Path(argument(record["argv"], "-m", ""))]
+    identity = [(str(path), path.stat().st_size, path.stat().st_mtime_ns) for path in files]
+    return hashlib.sha256(json.dumps([SPECULATION_VERSION, record["argv"], identity]).encode()).hexdigest()
+
+
+def speculation_trial(record, prompts, reference=None, check=False, context_limit=32768):
+    process = None
+    port = free_port()
+    log_path = LOGS / f"speculation-{time.time_ns()}.log"
+    receipt = {"profile": record["profile"], "argv": record["argv"], "log": str(log_path),
+               "measurements": [], "status": "failed"}
+    try:
+        settings = read_json(STATE / "settings.json", {}) or {}
+        plan = context_plan(record, context_limit, settings.get("ram_reserve_mib", RAM_RESERVE),
+                            settings.get("vram_reserve_mib", VRAM_RESERVE))
+        with log_path.open("w") as log:
+            process = start(plan["argv"], port, plan["context"], log,
+                            ram_floor=plan["ram_reserve_mib"], memory_plan=plan)
+            receipt["context"] = process.actual_context
+            for name, prompt in prompts:
+                started = time.monotonic()
+                result = request(port, "/completion", {"prompt": prompt, "n_predict": 64,
+                    "temperature": 0, "top_k": 1, "seed": 42, "ignore_eos": True,
+                    "cache_prompt": False, "return_tokens": True}, timeout=180)
+                elapsed = time.monotonic() - started
+                timing, tokens = result["timings"], result["tokens"]
+                if timing["predicted_n"] < 63 or len(tokens) != timing["predicted_n"]:
+                    raise RuntimeError("Incomplete token-by-token qualification")
+                exact = reference is None or tokens == reference[name]
+                receipt["measurements"].append(dict(timing, name=name, wall_seconds=elapsed,
+                                                    tokens=tokens, exact_match=exact))
+            measurements = receipt["measurements"]
+            generated = sum(m["predicted_n"] for m in measurements)
+            receipt.update(status="done", decode_tps=generated / (sum(m["predicted_ms"] for m in measurements) / 1000),
+                           wall_tps=generated / sum(m["wall_seconds"] for m in measurements),
+                           exact_match=all(m["exact_match"] for m in measurements),
+                           accepted=sum(m.get("draft_n_accepted", 0) for m in measurements),
+                           quality=quality(port) if check else None)
+    except Exception as exc:
+        receipt["error"] = str(exc)
+    finally:
+        stop_process(process)
+        with (LOGS / "speculation-benchmarks.jsonl").open("a") as file:
+            file.write(json.dumps(receipt) + "\n")
+        print(json.dumps({k: v for k, v in receipt.items() if k not in ("argv", "measurements")}), flush=True)
+    return receipt
+
+
+def speculation_wins(candidate, current):
+    return (candidate.get("status") == "done" and candidate.get("exact_match")
+            and candidate["context"] == current["context"]
+            and candidate["decode_tps"] >= current["decode_tps"] * 1.03
+            and candidate["wall_tps"] >= current["wall_tps"] * 0.97)
+
+
+def qualify_speculation():
+    profiles = read_json(STATE / "profiles.json")
+    saved = profiles[0]
+    key = speculation_fingerprint(saved)
+    status = {"version": SPECULATION_VERSION, "profile_key": key, "target_decode_tps": TARGET_DECODE_TPS,
+              "phase": "running", "trials": []}
+    atomic_json(SPECULATION_STATUS, status)
+    settings = read_json(STATE / "settings.json")
+    requested = settings.get("context", "auto")
+    screen_context = min(32768, int(saved.get("context", 32768)))
+    if str(requested).lower() != "auto":
+        screen_context = min(screen_context, int(requested))
+
+    def measure(record, prompts, reference=None, check=False, context_limit=screen_context):
+        result = speculation_trial(record, prompts, reference, check, context_limit)
+        status["trials"].append({k: v for k, v in result.items() if k not in ("argv", "measurements")})
+        atomic_json(SPECULATION_STATUS, status)
+        return result
+
+    def tokens(result):
+        return {m["name"]: m["tokens"] for m in result["measurements"]}
+
+    plain = speculation_profile(saved, "none")
+    reference = measure(plain, SPECULATION_PROMPTS)
+    if reference["status"] != "done":
+        raise RuntimeError("Could not establish a non-speculative reference")
+    oracle = tokens(reference)
+    current = reference if list(saved["argv"]) == plain["argv"] else measure(saved, SPECULATION_PROMPTS, oracle)
+    if current["status"] != "done":
+        raise RuntimeError("Could not measure the installed profile")
+
+    candidates = [(plain, reference)]
+    # Short model-free drafts reduce the expert-union cost identified in
+    # Cascade. The external heads keep all final tokens target-verified.
+    variants = [speculation_profile(saved, "ngram-short", 4),
+                speculation_profile(saved, "ngram-multi", 4)]
+    for name, lengths in (("mtp-q4", (1, 2)), ("dflash2-q4", (2, 4))):
+        repo, revision, filename, size, digest = DRAFTERS[name]
+        try:
+            draft = download(repo, filename, size / 1e9, revision=revision,
+                             pinned_size=size, pinned_sha256=digest)
+            variants.extend(speculation_profile(saved, name, n, draft) for n in lengths)
+        except Exception as exc:
+            status["trials"].append({"profile": name, "status": "unavailable", "error": str(exc)})
+            atomic_json(SPECULATION_STATUS, status)
+
+    for variant in variants:
+        measured = measure(variant, SPECULATION_PROMPTS, oracle)
+        if not measured.get("accepted"):
+            continue
+        candidates.append((variant, measured))
+
+    winner, winner_result = saved, current
+    held_winner = None
+    repeated_current = None
+    for candidate, result in sorted(candidates, key=lambda r: r[1].get("decode_tps", 0), reverse=True):
+        if not speculation_wins(result, current):
+            continue
+        settings = read_json(STATE / "settings.json")
+        requested = settings.get("context", "auto")
+        ram = settings.get("ram_reserve_mib", "auto")
+        vram = settings.get("vram_reserve_mib", "auto")
+        try:
+            serving_context = context_plan(saved, requested, ram, vram)["context"]
+            if context_plan(candidate, requested, ram, vram)["context"] < serving_context:
+                status["trials"].append({"profile": candidate["profile"], "status": "rejected", "error": "Serving context would shrink"})
+                continue
+        except (OSError, RuntimeError, ValueError) as exc:
+            status["trials"].append({"profile": candidate["profile"], "status": "rejected", "error": str(exc)})
+            continue
+        if repeated_current is None:
+            repeated_current = measure(saved, SPECULATION_PROMPTS, oracle, check=True)
+        if repeated_current["status"] != "done":
+            break
+        repeat = measure(candidate, SPECULATION_PROMPTS, oracle, check=True)
+        if (candidate["profile"]["spec"] != "none" and not repeat.get("accepted")) or not speculation_wins(repeat, repeated_current) or not preserves(saved.get("quality") or {}, repeat.get("quality") or {}) or \
+           not preserves(repeated_current.get("quality") or {}, repeat.get("quality") or {}):
+            continue
+        held_reference = measure(plain, SPECULATION_HELD, context_limit=serving_context)
+        if held_reference["status"] != "done":
+            continue
+        held_current = measure(saved, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context)
+        held_candidate = measure(candidate, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context)
+        if held_current["status"] != "done" or not speculation_wins(held_candidate, held_current):
+            continue
+        winner, winner_result = candidate, repeat
+        held_winner = held_candidate
+        winner = dict(winner, quality=repeat["quality"],
+                      speculation_decode_tps=held_candidate["decode_tps"],
+                      speculation_wall_tps=held_candidate["wall_tps"],
+                      speculation_qualification=SPECULATION_VERSION,
+                      speculation_log=repeat["log"])
+        updated = [winner] + [r for r in profiles if r["argv"] != winner["argv"]]
+        previous = read_json(ROOT / "winner.json", {}) or {}
+        atomic_json(ROOT / "winner.json", {**previous, "winner": winner, "fallback": saved})
+        atomic_json(STATE / "profiles.json", updated)
+        break
+
+    qualified = held_winner or winner_result
+    status.update(phase="complete", profile_key=speculation_fingerprint(winner),
+                  installed_decode_tps=current["decode_tps"], qualified_decode_tps=qualified["decode_tps"],
+                  qualified_context=qualified["context"], full_context_verified=held_winner is not None,
+                  decode_screen_target_reached=held_winner is not None and min(qualified["decode_tps"], winner_result["decode_tps"]) >= TARGET_DECODE_TPS,
+                  selected_profile=winner["profile"])
+    atomic_json(SPECULATION_STATUS, status)
+
+
+def maybe_qualify_speculation(profiles, settings):
+    record = profiles[0]
+    if not settings.get("optimize_speculation", True) or record["profile"]["backend"] != "cpu":
+        return
+    model = argument(record["argv"], "-m", None)
+    if gguf_context_limit(model, return_arch=True)[0] != "qwen4exp":
+        return
+    key = speculation_fingerprint(record)
+    status = read_json(SPECULATION_STATUS, {}) or {}
+    if status.get("profile_key") == key and status.get("phase") in ("complete", "failed"):
+        return
+    atomic_json(SPECULATION_STATUS, {"version": SPECULATION_VERSION, "profile_key": key,
+                                     "phase": "running", "target_decode_tps": TARGET_DECODE_TPS})
+    # One bounded qualification per installed profile. The original model
+    # and saved profiles survive timeouts or failed experiments. Run the
+    # child and its inference workers in a separate process group.
+    process = subprocess.Popen([sys.executable, str(RUNTIME_PATH), "speculation-qualify"], start_new_session=True)
+    try:
+        process.wait(timeout=720)
+        if process.returncode:
+            raise RuntimeError(f"Qualification exited with status {process.returncode}")
+    except (subprocess.TimeoutExpired, RuntimeError) as exc:
+        failure = str(exc)
+    else:
+        failure = None
+    finally:
+        if process.poll() is None:
+            try:
+                os.killpg(process.pid, signal.SIGTERM)
+                process.wait(timeout=15)
+            except (ProcessLookupError, subprocess.TimeoutExpired):
+                if process.poll() is None:
+                    os.killpg(process.pid, signal.SIGKILL)
+                    process.wait()
+    if failure:
+        status = read_json(SPECULATION_STATUS, {}) or {}
+        atomic_json(SPECULATION_STATUS, {**status, "phase": "failed", "profile_key": key, "error": failure})
+        print(f"Speculation qualification deferred: {failure}", flush=True)
 
 
 # ============================================================
@@ -1829,6 +2104,11 @@ def serve():
     signal.signal(signal.SIGTERM, interrupted)
     signal.signal(signal.SIGINT, interrupted)
 
+    try:
+        maybe_qualify_speculation(profiles, settings)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"Speculation qualification unavailable: {exc}", flush=True)
+    profiles = read_json(STATE / "profiles.json")
     tried = set()
 
     for record in profiles:
@@ -1878,6 +2158,8 @@ def serve():
                     "profile": dict(record["profile"], ctx=actual),
                     "benchmark_tps": record.get("decode_tps", record.get("score")),
                     "benchmark_end_to_end_tps": record.get("score") if record.get("benchmark_version") == 2 else None,
+                    "speculation_decode_tps": record.get("speculation_decode_tps"),
+                    "speculation_wall_tps": record.get("speculation_wall_tps"),
                     "runtime_release": RUNTIME_RELEASE,
                     "runtime_digest": RUNTIME_DIGEST,
                     "context_plan": {key: value for key, value in attempt.items() if key != "argv"},
@@ -2180,6 +2462,9 @@ if mode == "prepare":
 
 elif mode == "serve":
     serve()
+
+elif mode == "speculation-qualify":
+    qualify_speculation()
 
 elif mode == "client":
     client()
@@ -2589,6 +2874,9 @@ case "${1:-status}" in
     update-status)
         python3 "$HOME/.local/share/qwen4-hyperdrive/update.py" status
         ;;
+    optimize-status)
+        cat "$HOME/.local/share/qwen4-hyperdrive/speculation-qualification.json"
+        ;;
     update-enable)
         sudo systemctl enable --now qwen4-hyperdrive-update.timer
         ;;
@@ -2596,7 +2884,7 @@ case "${1:-status}" in
         sudo systemctl disable --now qwen4-hyperdrive-update.timer
         ;;
     *)
-        echo "Usage: qwen4ctl {start|stop|restart|status|logs|enable|disable|health|metrics|prefill|endpoint|profile|update|update-status|update-enable|update-disable}"
+        echo "Usage: qwen4ctl {start|stop|restart|status|logs|enable|disable|health|metrics|prefill|endpoint|profile|update|update-status|optimize-status|update-enable|update-disable}"
         exit 1
         ;;
 esac
@@ -2753,6 +3041,7 @@ SERVICE MANAGEMENT
     qwen4ctl disable
     qwen4ctl update
     qwen4ctl update-status
+    qwen4ctl optimize-status
     qwen4ctl update-enable
     qwen4ctl update-disable
 

@@ -107,7 +107,8 @@ curl -fsSL https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/main/set
 | `RETUNE` | `0` | Set to `1` to ignore saved profiles and rerun qualification |
 | `RETUNE_PREFILL` | `1` | Requalify an older saved profile once with prefill-aware workloads; set `0` to skip |
 | `AUTO_UPDATE` | `1` | Enable automatic updates to the Hyperdrive runtime and launchers |
-| `TRY_QUANTS` | `1` | Consider alternative GGUF quants if the reference quality gate passes |
+| `TRY_QUANTS` | `0` | Keep the selected full target quantization. Set to `1` to explicitly permit alternative quants |
+| `OPTIMIZE_SPECULATION` | `1` | Qualify available CPU proposal methods once per engine and target profile |
 | `AUTO_DRIVER` | `1` | Allow automatic NVIDIA driver installation if relevant; `0` skips driver installation |
 | `BENCH_TOKENS` | `96` | Generated tokens per benchmark workload |
 | `MODEL` | auto | Explicit readable local GGUF path for a fresh or forced qualification |
@@ -195,6 +196,7 @@ The installer deploys `qwen4-hyperdrive.service` as a systemd system service run
 | `qwen4ctl disable` | Disable automatic startup and stop the service |
 | `qwen4ctl update` | Check the repository immediately |
 | `qwen4ctl update-status` | Show installed revision, pending update or rollback details |
+| `qwen4ctl optimize-status` | Show measured proposal qualification, rejection reasons and selected profile |
 | `qwen4ctl update-enable` | Enable automatic repository updates |
 | `qwen4ctl update-disable` | Disable automatic repository updates |
 
@@ -216,6 +218,12 @@ time alongside decode and the context high watermark. Freehand also records each
 tokens, cached tokens and elapsed time in its session journal. A sudden rise in processed tokens with an
 otherwise retained cached prefix indicates new tool output; low cached-token counts across successive requests
 indicate prefix reprocessing. Long-context CPU throughput needs to be measured on the machine itself.
+
+### CPU proposal qualification
+
+For the full Qwen4 target, Hyperdrive can evaluate prompt-lookup proposals and pinned external MTP and DFlash2 heads. The target GGUF, expert routing, KV precision and qualified runtime controls are retained. Proposal downloads are revision and SHA-256 pinned. Candidates must produce the same greedy token sequence as the unspeculated target on the qualification panel, preserve the existing quality checks and improve measured committed-token throughput without materially reducing total generated throughput. Finalists are evaluated on different prompts at the full serving context. The runtime retains the previous profile if a candidate fails or qualification times out. The bounded startup qualification can take up to 12 minutes once per target and engine profile. Set `OPTIMIZE_SPECULATION=0` when running the installer to skip it.
+
+`qwen4ctl optimize-status` reports the qualification. Complete measured receipts are under `~/.cache/qwen4-hyperdrive/logs/speculation-benchmarks.jsonl`. A decode-screen result is only a component measurement. The 30 TPS engineering objective requires the actual deployed endpoint and independent autonomous-task checks. See [CPU research measurements](docs/cpu-research.md).
 
 Equivalent native commands:
 
