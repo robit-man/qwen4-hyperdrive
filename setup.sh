@@ -1818,6 +1818,13 @@ echo "Waiting for the system service to load Qwen4..."
 
 if python3 "$STATE/hyperdrive.py" ready 900; then
     echo "Inference service successfully qualified."
+    if [[ -x "$HOME/.local/bin/freehand" ]]; then
+        if "$HOME/.local/bin/freehand" login hyperdrive; then
+            echo "Freehand's default connection is the active Hyperdrive model."
+        else
+            echo "Freehand connection registration failed; API service remains usable." >&2
+        fi
+    fi
 else
     echo "Service not ready yet. Inspect the logs below."
 fi

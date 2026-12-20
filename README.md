@@ -141,7 +141,9 @@ qwen4-freehand -p "Summarize this project"
 
 The launcher waits for the inference service, uses its OpenAI-compatible API and writes the active context window
 to an isolated Freehand configuration under `~/.local/share/qwen4-hyperdrive/client-config/freehand`. Existing
-personal Freehand settings and sessions remain available through the regular `freehand` command.
+personal Freehand settings and sessions remain available through the regular `freehand` command. The installer
+also registers the ready Hyperdrive service as the default connection for bare `freehand`, retaining existing
+saved connections. Freehand refreshes the advertised model and actual active context on subsequent launches.
 
 If the commands are not found:
 
