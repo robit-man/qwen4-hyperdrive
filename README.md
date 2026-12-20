@@ -105,6 +105,8 @@ curl -fsSL https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/main/set
 | `VRAM_RESERVE_MIB` | `auto` | Keep 5% of device VRAM free, at least 1024 MiB; override in MiB |
 | `PORT` | `17381` | Preferred loopback port; installer searches nearby ports if occupied |
 | `RETUNE` | `0` | Set to `1` to ignore saved profiles and rerun qualification |
+| `RETUNE_PREFILL` | `1` | Requalify an older saved profile once with prefill-aware workloads; set `0` to skip |
+| `AUTO_UPDATE` | `1` | Enable automatic updates to the Hyperdrive runtime and launchers |
 | `TRY_QUANTS` | `1` | Consider alternative GGUF quants if the reference quality gate passes |
 | `AUTO_DRIVER` | `1` | Allow automatic NVIDIA driver installation if relevant; `0` skips driver installation |
 | `BENCH_TOKENS` | `96` | Generated tokens per benchmark workload |
@@ -191,13 +193,23 @@ The installer deploys `qwen4-hyperdrive.service` as a systemd system service run
 | `qwen4ctl endpoint` | Display actual server URL |
 | `qwen4ctl enable` | Enable automatic startup and start the service |
 | `qwen4ctl disable` | Disable automatic startup and stop the service |
+| `qwen4ctl update` | Check the repository immediately |
+| `qwen4ctl update-status` | Show installed revision, pending update or rollback details |
+| `qwen4ctl update-enable` | Enable automatic repository updates |
+| `qwen4ctl update-disable` | Disable automatic repository updates |
+
+### Automatic repository updates
+
+The initial installer enables `qwen4-hyperdrive-update.timer`, which checks the GitHub main branch at boot and roughly every five minutes. Each update is downloaded at its exact commit, checked for Python and shell syntax, and staged in a separate release directory. The update service runs as the installing user and retains the model, native engine build, settings and qualified profiles. It switches the runtime and launchers atomically. Changes to the inference runtime wait for an idle server with stable request and token counters, then restart the supervisor and verify the new release reaches inference readiness. If validation fails, the previous release is restored and the failed revision is recorded. An explicitly stopped server stays stopped, with validation deferred to its next startup.
+
+Run `qwen4ctl update-status` to inspect the current revision and `journalctl -u qwen4-hyperdrive-update.service` for update logs. Current installations need one installer rerun to install the timer. Host package, systemd unit and native engine build changes still use the installer. Ordinary runtime and launcher updates no longer require reinstalling the model or manually rerunning setup.
 
 ### Prefill on the Intel Core i3 / 64 GiB Shuttle
 
 The larger auto-sized context is reserved capacity. During each agent turn llama.cpp still processes the actual
 uncached prompt suffix; prompt caching is enabled for the live service. A tool call that returns a large block of
 text can cause a substantial new prefill on the four-core i3 even when the previous conversation is reused.
-The benchmark's independent prompt measurements deliberately set `cache_prompt=false`.
+The qualification workloads now measure a cold prompt, substantial new tool output and a follow-up sharing the previous prompt prefix. They record actual wall time, decode rate, prefill rate and reused tokens.
 
 Run `qwen4ctl prefill 5` during tool-heavy turns to sample the server's processed prompt-token count and prefill
 time alongside decode and the context high watermark. Freehand also records each model call's total input
@@ -250,7 +262,7 @@ The service binds to loopback by default. Do not expose the unauthenticated infe
 
 1. **Provision:** reuse completed installations; discover CPU topology and NVIDIA devices; build missing backends.
 2. **Acquire:** reuse existing GGUFs or Ollama blobs; otherwise download the original model using resumable transfers.
-3. **Benchmark:** establish a non-speculative CPU reference, then compare permitted backends, threads, native MTP, n-gram and hybrid speculation, lazy loading, batch sizes and KV-cache formats.
+3. **Benchmark:** establish a non-speculative CPU reference, then compare permitted backends, threads, native MTP, n-gram and hybrid speculation, lazy loading, batch sizes and KV-cache formats. Profile selection uses generated tokens divided by total measured request wall time across cold and cached-turn workloads. Decode-only throughput remains available separately. Invalid or slower batch settings are rejected; old installations automatically requalify the existing model and engine once against larger batches and physical-core versus logical-thread prompt processing. A replacement must improve the measured score by at least 3% on both the initial trial and quality-checked repeat while preserving the saved reference checks.
 4. **Qualify:** retest promising profiles against the reference capability checks. Consider imatrix variants only when the reference gate is sufficiently reliable, and require at least an 8% reproducible gain over the optimized original weights before selecting one.
 5. **Deploy:** persist the winning profile and fallbacks, choose an available port, start the systemd service and verify actual inference.
 
@@ -278,6 +290,8 @@ The alternate weights come from [mradermacher's importance-matrix quantizations]
 | `~/.local/share/qwen4-hyperdrive/` | Runtime, persistent profiles, settings and active state |
 | `/etc/systemd/system/qwen4-hyperdrive.service` | Service definition |
 | `~/.local/bin/qwen4-code`, `qwen4ctl` | Client and management launchers |
+| `~/.local/share/qwen4-hyperdrive/releases/` | Staged and previous runtime generations |
+| `~/.local/share/qwen4-hyperdrive/update-status.json` | Repository revision, update state and rollback outcome |
 
 ## Troubleshooting
 

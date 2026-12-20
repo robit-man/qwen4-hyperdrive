@@ -15,7 +15,7 @@ SETUP = (ROOT / "setup.sh").read_text()
 
 class ClientTests(unittest.TestCase):
     def test_both_npm_clients_are_installed_in_the_user_prefix(self):
-        functions = SETUP[SETUP.index("ensure_npm() {"):SETUP.index("\ninstall_agent_clients\n")]
+        functions = SETUP[SETUP.index("ensure_npm() {"):SETUP.index('\nif [[ -z "$STAGE_ONLY" ]]; then\ninstall_agent_clients\n')]
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             home = root / "home"

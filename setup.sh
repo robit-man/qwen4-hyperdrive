@@ -15,6 +15,7 @@ export RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-auto}"
 export VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-auto}"
 export BACKEND="${BACKEND:-auto}"
 export RETUNE="${RETUNE:-0}"
+export RETUNE_PREFILL="${RETUNE_PREFILL:-1}"
 export TRY_QUANTS="${TRY_QUANTS:-1}"
 export AUTO_DRIVER="${AUTO_DRIVER:-1}"
 export BENCH_TOKENS="${BENCH_TOKENS:-96}"
@@ -22,28 +23,38 @@ export MODEL="${MODEL:-}"
 export PATH="$HOME/.local/bin:$HOME/.opencode/bin:$PATH"
 
 SERVICE=qwen4-hyperdrive.service
+STAGE_ONLY=${HYPERDRIVE_STAGE_DIR:-}
 
-[[ "$EUID" != 0 ]] || {
+[[ "$EUID" != 0 || -n "$STAGE_ONLY" ]] || {
     echo "Run this as your normal user, not root."
     exit 1
 }
 
-mkdir -p "$ROOT/models" "$ROOT/logs" "$STATE" "$HOME/.local/bin"
+if [[ -n "$STAGE_ONLY" ]]; then
+    DEPLOY_DIR=$STAGE_ONLY
+else
+    mkdir -p "$ROOT/models" "$ROOT/logs" "$STATE" "$HOME/.local/bin"
+    DEPLOY_DIR=$(mktemp -d "$STATE/.deploy.XXXXXX")
+    trap 'rm -rf "$DEPLOY_DIR"' EXIT
+fi
+mkdir -p "$DEPLOY_DIR/bin"
 
 # ============================================================
 # BASIC DEPENDENCIES
 # ============================================================
 
-MISSING=()
+if [[ -z "$STAGE_ONLY" ]]; then
+    MISSING=()
 
-for p in python3 curl ca-certificates acl pciutils xz-utils; do
-    dpkg-query -W -f='${Status}' "$p" 2>/dev/null |
-        grep -q 'install ok installed' || MISSING+=("$p")
-done
+    for p in python3 curl ca-certificates acl pciutils xz-utils git; do
+        dpkg-query -W -f='${Status}' "$p" 2>/dev/null |
+            grep -q 'install ok installed' || MISSING+=("$p")
+    done
 
-if ((${#MISSING[@]})); then
-    sudo apt-get update
-    sudo apt-get install -y "${MISSING[@]}"
+    if ((${#MISSING[@]})); then
+        sudo apt-get update
+        sudo apt-get install -y "${MISSING[@]}"
+    fi
 fi
 
 # Install the npm clients before the lengthy model download. Keep the client
@@ -124,18 +135,28 @@ install_agent_clients() {
     hash -r
 }
 
+if [[ -z "$STAGE_ONLY" ]]; then
 install_agent_clients
+
+# Pause the updater while a manual installation owns the runtime.
+if systemctl is-active --quiet qwen4-hyperdrive-update.timer; then
+    sudo systemctl stop qwen4-hyperdrive-update.timer
+fi
+if systemctl is-active --quiet qwen4-hyperdrive-update.service; then
+    sudo systemctl stop qwen4-hyperdrive-update.service
+fi
 
 # Stop only our existing managed service, if installed.
 if systemctl is-active --quiet "$SERVICE"; then
     sudo systemctl stop "$SERVICE"
+fi
 fi
 
 # ============================================================
 # PERSISTENT INSTALLER / AUTOTUNER / SERVICE RUNTIME
 # ============================================================
 
-cat > "$STATE/hyperdrive.py" <<'PY'
+cat > "$DEPLOY_DIR/hyperdrive.py" <<'PY'
 #!/usr/bin/env python3
 
 import os
@@ -159,6 +180,9 @@ from pathlib import Path
 HOME = Path.home()
 ROOT = HOME / ".cache/qwen4-hyperdrive"
 STATE = HOME / ".local/share/qwen4-hyperdrive"
+RUNTIME_PATH = Path(__file__).resolve()
+RUNTIME_RELEASE = RUNTIME_PATH.parent.name
+RUNTIME_DIGEST = hashlib.sha256(RUNTIME_PATH.read_bytes()).hexdigest()
 MODELS = ROOT / "models"
 LOGS = ROOT / "logs"
 
@@ -1013,13 +1037,13 @@ def plan_fits_now(plan, binary):
     return True
 
 
-def completion(port, prompt, n):
+def completion(port, prompt, n, cache_prompt=False):
     result = request(port, "/completion", {
         "prompt": prompt,
         "n_predict": n,
         "temperature": 0,
         "seed": 42,
-        "cache_prompt": False,
+        "cache_prompt": cache_prompt,
         "ignore_eos": True,
         "stream": False
     })
@@ -1180,13 +1204,13 @@ def make_profile(
     model, label="Q4_K_M", backend="cpu",
     threads=P, spec="none", ctx=32768,
     kv="q8_0", fa="on", lazy="auto",
-    batch=256, ubatch=128
+    batch=256, ubatch=128, batch_threads=L
 ):
     meta = dict(
         model=model, label=label, backend=backend,
         threads=threads, spec=spec, ctx=ctx,
         kv=kv, fa=fa, lazy=lazy,
-        batch=batch, ubatch=ubatch
+        batch=batch, ubatch=ubatch, batch_threads=batch_threads
     )
 
     binary = CPU_BIN if backend == "cpu" else GPU_BIN
@@ -1198,7 +1222,7 @@ def make_profile(
         "-c", str(ctx),
         "-np", "1",
         "-t", str(threads),
-        "-tb", str(L),
+        "-tb", str(batch_threads),
         "-b", str(batch),
         "-ub", str(ubatch),
         "-ctk", kv,
@@ -1222,7 +1246,7 @@ def make_profile(
             args += [
                 "--cpu-mask", PMASK,
                 "--cpu-strict", "1",
-                "--cpu-mask-batch", LMASK
+                "--cpu-mask-batch", PMASK if batch_threads == P else LMASK
             ]
 
     elif backend == "cuda-cache":
@@ -1409,39 +1433,45 @@ def trial(record, check=False):
             p = start(plan["argv"], port, plan["context"], log,
                       ram_floor=plan["ram_reserve_mib"], memory_plan=plan)
 
+            # Representative cold prompt and two successive turns with a
+            # substantial shared prefix and newly appended tool output.
+            listing = "\n".join(
+                f"record_{i:02d}: path=src/module_{i:02d}.py, status=modified, "
+                f"lines={12 + i}, warnings={i % 3}"
+                for i in range(32)
+            )
+            bulk = ("Review the following repository inventory and propose "
+                    "an implementation plan for validating its records.\n" + listing)
             prompts = [
-                "Explain the architecture of a distributed "
-                "append-only storage engine in detail.",
-                (
-                    "def normalize(value):\n"
-                    "    return str(value).strip().lower()\n\n"
-                ) * 10 +
-                "Continue with Python functions for validating "
-                "and serializing database records."
+                ("Explain the architecture of a distributed "
+                 "append-only storage engine in detail.", False),
+                (bulk, True),
+                (bulk + "\nThe next tool returned three failed checks: "
+                 "missing fields, duplicate identifiers, and invalid dates. "
+                 "Explain how to investigate and fix each failure.", True),
             ]
 
             rates = []
             measurements = []
 
-            for prompt in prompts:
-                result = completion(port, prompt, BENCH)
+            for prompt, cache in prompts:
+                started = time.monotonic()
+                result = completion(port, prompt, BENCH, cache_prompt=cache)
+                elapsed = time.monotonic() - started
                 timing = result["timings"]
-
                 rate = timing["predicted_per_second"]
 
-                if rate <= 0 or \
-                   timing["predicted_n"] < BENCH - 1:
-                    raise RuntimeError(
-                        "Incomplete generation"
-                    )
+                if rate <= 0 or timing["predicted_n"] < BENCH - 1:
+                    raise RuntimeError("Incomplete generation")
 
                 rates.append(rate)
-                measurements.append(timing)
+                measurements.append(dict(timing, wall_seconds=elapsed, cache_prompt=cache))
 
                 print(
                     f"Decode: {rate:.2f} TPS | "
-                    f"Prefill: "
-                    f"{timing['prompt_per_second']:.2f} TPS"
+                    f"Prefill: {timing['prompt_per_second']:.2f} TPS | "
+                    f"Cached: {timing.get('cache_n', 0)} tokens | "
+                    f"Wall: {elapsed:.2f}s"
                 )
 
             r = dict(record)
@@ -1449,7 +1479,11 @@ def trial(record, check=False):
             r["profile"] = dict(record["profile"], ctx=p.actual_context)
             r["argv"] = change_arg(record["argv"], "-c", p.actual_context)
             r["memory_plan"] = plan
-            r["score"] = math.sqrt(rates[0] * rates[1])
+            r["benchmark_version"] = 2
+            r["decode_tps"] = math.exp(sum(math.log(rate) for rate in rates) / len(rates))
+            r["score"] = sum(timing["predicted_n"] for timing in measurements) / sum(
+                timing["wall_seconds"] for timing in measurements)
+            r["score_kind"] = "end_to_end_generated_tps"
             r["log"] = str(path)
             r["quality"] = quality(port) if check else None
             r["measurements"] = measurements
@@ -1459,7 +1493,7 @@ def trial(record, check=False):
             with (LOGS / "service-benchmarks.jsonl").open("a") as f:
                 f.write(json.dumps(r) + "\n")
 
-            print(f"Combined: {r['score']:.2f} TPS")
+            print(f"End-to-end: {r['score']:.2f} generated TPS | Decode: {r['decode_tps']:.2f} TPS")
 
             return r
 
@@ -1556,7 +1590,9 @@ def fresh_install():
         {"lazy": "off"},
         {"lazy": "on"},
         {"kv": "q4_0"},
-        {"batch": 512, "ubatch": 256}
+        {"batch": 512, "ubatch": 256},
+        {"batch": 1024, "ubatch": 512},
+        {"batch_threads": P}
     ):
         candidates.append(
             trial(vary(tuned, **change))
@@ -1648,7 +1684,7 @@ def fresh_install():
 
     print("\nWINNING PROFILE")
     print(json.dumps(winner["profile"], indent=2))
-    print(f"Qualified TPS: {winner['score']:.2f}")
+    print(f"Qualified end-to-end TPS: {winner['score']:.2f}")
 
     return [winner, original, reference]
 
@@ -1657,18 +1693,75 @@ def fresh_install():
 # PREPARE SERVICE CONFIGURATION
 # ============================================================
 
+def retune_prefill(profiles):
+    # Requalify existing weights and engine once with the prefill-aware
+    # workloads. Preserve the saved profile flags and change only batching.
+    saved = profiles[0]
+    if saved.get("benchmark_version") == 2 or os.getenv("RETUNE_PREFILL", "1") != "1":
+        return profiles
+    print("\nMeasuring prefill and cached-turn throughput on the installed model.")
+    context = min(saved["context"], CTX or 32768, 32768)
+    original = dict(saved, context=context, argv=change_arg(saved["argv"], "-c", context))
+    baseline = trial(original, check=True)
+    if not baseline or not preserves(saved.get("quality") or {}, baseline["quality"]):
+        print("Baseline could not be requalified; retaining the saved profile.")
+        return profiles
+
+    def batch_variant(**changes):
+        args = list(original["argv"])
+        for name, flag in (("batch", "-b"), ("ubatch", "-ub"), ("batch_threads", "-tb")):
+            if name in changes:
+                args = change_arg(args, flag, changes[name])
+        if "batch_threads" in changes and "--cpu-mask-batch" in args:
+            args = change_arg(args, "--cpu-mask-batch", PMASK if changes["batch_threads"] == P else LMASK)
+        return dict(original, argv=args, profile=dict(original["profile"], **changes))
+
+    variants = [batch_variant(batch=512, ubatch=256), batch_variant(batch=1024, ubatch=512)]
+    if P != L and original["profile"].get("backend") == "cpu":
+        threads = L if original["profile"].get("batch_threads", L) == P else P
+        variants.append(batch_variant(batch_threads=threads))
+    seen = {tuple(original["argv"])}
+    candidates = []
+    for variant in variants:
+        signature = tuple(variant["argv"])
+        if signature not in seen:
+            seen.add(signature)
+            result = trial(variant)
+            if result and result["context"] == baseline["context"]:
+                candidates.append(result)
+    winner = baseline
+    for candidate in sorted(candidates, key=lambda r: r["score"], reverse=True):
+        if candidate["score"] < baseline["score"] * 1.03:
+            break
+        checked = trial(candidate, check=True)
+        if checked and checked["context"] == baseline["context"] and \
+           checked["score"] >= baseline["score"] * 1.03 and \
+           preserves(baseline["quality"], checked["quality"]):
+            winner = checked
+            break
+    print(f"Prefill-aware qualification: {baseline['score']:.2f} -> {winner['score']:.2f} generated TPS")
+    # Retain the original qualified artifacts as fallbacks without changing
+    # the full automatically fitted serving context or the downloaded model.
+    updated = [winner] + [r for r in profiles if r["argv"] != winner["argv"]]
+    previous = read_json(ROOT / "winner.json", {}) or {}
+    atomic_json(ROOT / "winner.json", {**previous, "winner": winner,
+                                      "fallback": saved, "reference": previous.get("reference") or saved})
+    return updated
+
+
 def prepare():
     profiles = existing_profiles()
 
     if profiles:
         print("\nExisting qualified installation found.")
+        profiles = retune_prefill(profiles)
 
         for r in profiles:
             print(
                 r["profile"].get("label"),
                 r["profile"].get("backend"),
                 r.get("score", "unknown"),
-                "TPS"
+                r.get("score_kind", "decode TPS")
             )
 
     else:
@@ -1783,7 +1876,10 @@ def serve():
                     "port": port,
                     "context": actual,
                     "profile": dict(record["profile"], ctx=actual),
-                    "benchmark_tps": record.get("score"),
+                    "benchmark_tps": record.get("decode_tps", record.get("score")),
+                    "benchmark_end_to_end_tps": record.get("score") if record.get("benchmark_version") == 2 else None,
+                    "runtime_release": RUNTIME_RELEASE,
+                    "runtime_digest": RUNTIME_DIGEST,
                     "context_plan": {key: value for key, value in attempt.items() if key != "argv"},
                     "available_ram_mib": available_ram()
                 })
@@ -2108,61 +2204,339 @@ else:
     raise SystemExit("Unknown command")
 PY
 
-chmod 700 "$STATE/hyperdrive.py"
+cat > "$DEPLOY_DIR/update.py" <<'UPDATER_PY'
+#!/usr/bin/env python3
+"""Install and update the user-owned Hyperdrive runtime as atomic generations."""
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
 
-# ============================================================
-# RESUME INSTALLATION / REUSE PREVIOUS RESULTS
-# ============================================================
+HOME = Path.home()
+STATE = HOME / ".local/share/qwen4-hyperdrive"
+RELEASES = STATE / "releases"
+CURRENT = STATE / "current"
+STATUS = STATE / "update-status.json"
+SERVICE = "qwen4-hyperdrive.service"
+REPO = "https://github.com/robit-man/qwen4-hyperdrive.git"
+RAW = "https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive"
+FILES = ("hyperdrive.py", "update.py", "bin/qwen4-code", "bin/qwen4-freehand", "bin/qwen4ctl")
+OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
-python3 -u "$STATE/hyperdrive.py" prepare
 
-# ============================================================
-# INSTALL PERSISTENT SYSTEM SERVICE
-# ============================================================
+def read_json(path, default=None):
+    try:
+        return json.loads(path.read_text())
+    except FileNotFoundError:
+        return default
 
-sudo tee /etc/systemd/system/qwen4-hyperdrive.service >/dev/null <<EOF
-[Unit]
-Description=Qwen4 Hyperdrive Local AI Inference
-After=local-fs.target
 
-[Service]
-Type=simple
-User=$(id -un)
-WorkingDirectory=$HOME
-Environment="HOME=$HOME"
-Environment="OPENBLAS_NUM_THREADS=1"
-Environment="PYTHONUNBUFFERED=1"
-ExecStart=/usr/bin/python3 "$STATE/hyperdrive.py" serve
-Restart=on-failure
-RestartSec=5
-TimeoutStopSec=30
-KillMode=control-group
+def save_status(status, **changes):
+    status.update(changes, checked_at=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    temporary = STATUS.with_suffix(".tmp")
+    temporary.write_text(json.dumps(status, indent=2) + "\n")
+    temporary.replace(STATUS)
+    print(json.dumps(status), flush=True)
 
-[Install]
-WantedBy=multi-user.target
-EOF
 
-sudo systemctl daemon-reload
-sudo systemctl enable qwen4-hyperdrive.service
-sudo systemctl restart qwen4-hyperdrive.service
+def symlink(target, path):
+    temporary = path.with_name(path.name + ".next")
+    temporary.unlink(missing_ok=True)
+    temporary.symlink_to(target)
+    temporary.replace(path)
 
-# ============================================================
-# INSTALL EASY FUTURE COMMANDS
-# ============================================================
 
-cat > "$HOME/.local/bin/qwen4-code" <<'EOF'
+def validate(directory):
+    for name in FILES:
+        path = directory / name
+        if not path.is_file() or path.is_symlink():
+            raise RuntimeError(f"Release is missing {name}")
+        if path.suffix == ".py":
+            compile(path.read_bytes(), str(path), "exec")
+        else:
+            subprocess.run(["bash", "-n", str(path)], check=True)
+        path.chmod(0o700)
+
+
+def digest(directory):
+    hash_ = hashlib.sha256()
+    for name in FILES:
+        hash_.update(name.encode() + b"\0")
+        hash_.update(hashlib.sha256((directory / name).read_bytes()).digest())
+    return hash_.hexdigest()
+
+
+def activate(directory):
+    symlink(directory, CURRENT)
+
+
+def install_local(directory):
+    validate(directory)
+    release = RELEASES / ("local-" + digest(directory))
+    if not release.exists():
+        directory.rename(release)
+    previous = CURRENT.resolve().name if CURRENT.is_symlink() else None
+    activate(release)
+    for name in ("hyperdrive.py", "update.py"):
+        symlink(CURRENT / name, STATE / name)
+    local_bin = HOME / ".local/bin"
+    local_bin.mkdir(parents=True, exist_ok=True)
+    for name in FILES[2:]:
+        symlink(CURRENT / name, local_bin / Path(name).name)
+    save_status({}, installed_revision=None, current_release=release.name,
+                previous_release=previous, phase="installed locally")
+
+
+def latest_revision():
+    output = subprocess.check_output(
+        ["git", "ls-remote", "--exit-code", REPO, "refs/heads/main"],
+        text=True, timeout=60, env={**os.environ, "GIT_TERMINAL_PROMPT": "0"},
+    ).strip()
+    revision, ref = output.split()
+    if ref != "refs/heads/main" or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        raise RuntimeError("Unexpected upstream revision")
+    return revision
+
+
+def stage(revision):
+    release = RELEASES / revision
+    if not release.is_dir():
+        with tempfile.TemporaryDirectory(prefix=".update-", dir=STATE) as temporary:
+            temporary = Path(temporary)
+            installer = temporary / "setup.sh"
+            subprocess.run(["curl", "-fsSL", "--retry", "2", "--connect-timeout", "15",
+                            "--max-time", "120", f"{RAW}/{revision}/setup.sh", "-o", str(installer)], check=True)
+            candidate = temporary / "release"
+            subprocess.run(["bash", str(installer)], check=True, timeout=120,
+                           env={**os.environ, "HYPERDRIVE_STAGE_DIR": str(candidate)})
+            validate(candidate)
+            candidate.rename(release)
+    validate(release)
+    return release
+
+
+def service_state():
+    result = subprocess.check_output(["systemctl", "show", SERVICE, "--property=ActiveState",
+                                      "--property=MainPID"], text=True, timeout=10)
+    properties = dict(line.split("=", 1) for line in result.splitlines() if "=" in line)
+    return properties["ActiveState"], int(properties["MainPID"])
+
+
+def server_metrics():
+    active = read_json(STATE / "active.json")
+    if not active:
+        raise RuntimeError("Inference is starting")
+    base = f"http://127.0.0.1:{int(active['port'])}"
+    with OPENER.open(base + "/health", timeout=5) as response:
+        if json.load(response).get("status") != "ok":
+            raise RuntimeError("Inference is not ready")
+    with OPENER.open(base + "/metrics", timeout=5) as response:
+        lines = response.read(1024 * 1024).decode().splitlines()
+    keys = ("requests_processing", "requests_deferred", "prompt_tokens_total", "tokens_predicted_total")
+    values = {}
+    for line in lines:
+        fields = line.split()
+        if len(fields) >= 2 and fields[0] in {"llamacpp:" + key for key in keys}:
+            values[fields[0].split(":", 1)[1]] = float(fields[1])
+    if set(values) != set(keys):
+        raise RuntimeError("Inference metrics unavailable")
+    return values
+
+
+def idle(pid):
+    try:
+        first = server_metrics()
+        if first["requests_processing"] or first["requests_deferred"]:
+            return False
+        time.sleep(15)
+        return service_state() == ("active", pid) and first == server_metrics()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+        return False
+
+
+def request_restart(pid):
+    # The inference unit restarts cleanly on exit. Only signal the managed
+    # supervisor as its own user; no elevated updater or sudo grant is needed.
+    if pid and service_state() == ("active", pid):
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+
+
+def active_runtime_matches(release):
+    active = read_json(STATE / "active.json", {}) or {}
+    expected = hashlib.sha256((RELEASES / release / "hyperdrive.py").read_bytes()).hexdigest()
+    return active.get("runtime_digest") == expected
+
+
+def generation_ready(release):
+    try:
+        if active_runtime_matches(release):
+            server_metrics()
+            return True
+    except (OSError, ValueError, RuntimeError):
+        pass
+    return False
+
+
+def wait_release(release):
+    deadline = time.monotonic() + 1200
+    while time.monotonic() < deadline:
+        state, _ = service_state()
+        if state == "inactive":
+            return None  # The operator stopped the service.
+        if state == "active" and generation_ready(release):
+            return True
+        time.sleep(3)
+    return False
+
+
+def prune(status):
+    keep = {CURRENT.resolve().name, status.get("previous_release"), status.get("pending_revision")}
+    for directory in RELEASES.iterdir():
+        if directory.is_dir() and directory.name not in keep:
+            shutil.rmtree(directory)
+
+
+def rollback(status):
+    previous = RELEASES / status["previous_release"]
+    save_status(status, phase="rolling back", failed_revision=status["pending_revision"],
+                error="Updated inference did not become ready")
+    activate(previous)
+    state, pid = service_state()
+    if state == "active" and not generation_ready(previous.name):
+        request_restart(pid)
+    restored = wait_release(previous.name)
+    save_status(status, phase="rolled back", current_release=previous.name,
+                pending_revision=None, rollback_ready=restored, awaiting_startup=False,
+                installed_revision=status.get("previous_revision"))
+
+
+def finish_update(status):
+    revision = status["pending_revision"]
+    candidate = RELEASES / revision
+    state, pid = service_state()
+    if status["restart_required"] and state == "active" and not generation_ready(revision):
+        if active_runtime_matches(status["previous_release"]) and not idle(pid):
+            # A recovered activation must also respect requests that arrived
+            # since the last update attempt.
+            save_status(status, phase="activating", error="Waiting for inference to be idle")
+            return
+    activate(candidate)
+    verified = None
+    if status["restart_required"] and state not in ("inactive", "failed"):
+        if state == "active" and not generation_ready(revision) and active_runtime_matches(status["previous_release"]):
+            request_restart(pid)
+        verified = wait_release(revision)
+    if verified is False:
+        rollback(status)
+        return
+    deferred = status["restart_required"] and verified is None
+    save_status(status, installed_revision=revision, current_release=candidate.name,
+                pending_revision=None, phase="awaiting startup" if deferred else "installed",
+                awaiting_startup=deferred, failed_revision=None, error=None)
+    prune(status)
+
+
+def check(status):
+    if status.get("phase") == "rolling back":
+        rollback(status)
+        return
+    if status.get("phase") == "activating":
+        finish_update(status)
+        return
+    if status.get("awaiting_startup"):
+        state, _ = service_state()
+        if state != "inactive":
+            # A release installed while stopped is qualified on its first
+            # subsequent startup, with the same rollback behavior.
+            verified = wait_release(status["current_release"])
+            if verified is False:
+                save_status(status, pending_revision=status["installed_revision"],
+                            installed_revision=status.get("previous_revision"), awaiting_startup=False)
+                rollback(status)
+                return
+            if verified:
+                save_status(status, phase="installed", awaiting_startup=False)
+    revision = latest_revision()
+    if status.get("installed_revision") == revision:
+        save_status(status, phase="awaiting startup" if status.get("awaiting_startup") else "up to date",
+                    pending_revision=None, error=None)
+        return
+    if status.get("failed_revision") == revision:
+        save_status(status, phase="rolled back; waiting for a newer revision")
+        return
+    if status.get("awaiting_startup"):
+        return
+    candidate = stage(revision)
+    previous = CURRENT.resolve()
+    if digest(candidate) == digest(previous):
+        save_status(status, installed_revision=revision, pending_revision=None,
+                    phase="awaiting startup" if status.get("awaiting_startup") else "up to date", error=None)
+        prune(status)
+        return
+    runtime_changed = (candidate / "hyperdrive.py").read_bytes() != (previous / "hyperdrive.py").read_bytes()
+    state, pid = service_state()
+    if runtime_changed and state not in ("inactive", "failed"):
+        if state != "active" or not idle(pid):
+            save_status(status, phase="waiting for inference to be idle", pending_revision=revision, error=None)
+            prune(status)
+            return
+    save_status(status, phase="activating", pending_revision=revision, previous_release=previous.name,
+                previous_revision=status.get("installed_revision"), restart_required=runtime_changed, error=None)
+    finish_update(status)
+
+
+def main():
+    mode = sys.argv[1]
+    if mode == "status":
+        print(json.dumps(read_json(STATUS, {}), indent=2))
+        return
+    RELEASES.mkdir(parents=True, exist_ok=True)
+    with (STATE / "update.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if mode == "install-local":
+            install_local(Path(sys.argv[2]))
+            return
+        status = read_json(STATUS, {})
+        try:
+            if mode != "check":
+                raise ValueError(f"Unknown update command {mode}")
+            check(status)
+        except Exception as exc:
+            # Preserve an interrupted activation so the next check can finish
+            # its validation or rollback instead of forgetting the transaction.
+            save_status(status, error=str(exc))
+            raise
+
+
+if __name__ == "__main__":
+    main()
+UPDATER_PY
+
+cat > "$DEPLOY_DIR/bin/qwen4-code" <<'EOF'
 #!/usr/bin/env bash
 set -e
 exec python3 "$HOME/.local/share/qwen4-hyperdrive/hyperdrive.py" client "$@"
 EOF
 
-cat > "$HOME/.local/bin/qwen4-freehand" <<'EOF'
+cat > "$DEPLOY_DIR/bin/qwen4-freehand" <<'EOF'
 #!/usr/bin/env bash
 set -e
 exec python3 "$HOME/.local/share/qwen4-hyperdrive/hyperdrive.py" freehand "$@"
 EOF
 
-cat > "$HOME/.local/bin/qwen4ctl" <<'EOF'
+cat > "$DEPLOY_DIR/bin/qwen4ctl" <<'EOF'
 #!/usr/bin/env bash
 set -e
 
@@ -2209,16 +2583,70 @@ case "${1:-status}" in
     profile)
         cat "$HOME/.local/share/qwen4-hyperdrive/active.json"
         ;;
+    update)
+        sudo systemctl start qwen4-hyperdrive-update.service
+        ;;
+    update-status)
+        python3 "$HOME/.local/share/qwen4-hyperdrive/update.py" status
+        ;;
+    update-enable)
+        sudo systemctl enable --now qwen4-hyperdrive-update.timer
+        ;;
+    update-disable)
+        sudo systemctl disable --now qwen4-hyperdrive-update.timer
+        ;;
     *)
-        echo "Usage: qwen4ctl {start|stop|restart|status|logs|enable|disable|health|metrics|prefill|endpoint|profile}"
+        echo "Usage: qwen4ctl {start|stop|restart|status|logs|enable|disable|health|metrics|prefill|endpoint|profile|update|update-status|update-enable|update-disable}"
         exit 1
         ;;
 esac
 EOF
 
-chmod +x "$HOME/.local/bin/qwen4-code"
-chmod +x "$HOME/.local/bin/qwen4ctl"
-chmod +x "$HOME/.local/bin/qwen4-freehand"
+chmod +x "$DEPLOY_DIR/bin/qwen4-code"
+chmod +x "$DEPLOY_DIR/bin/qwen4ctl"
+chmod +x "$DEPLOY_DIR/bin/qwen4-freehand"
+
+chmod 700 "$DEPLOY_DIR/hyperdrive.py" "$DEPLOY_DIR/update.py"
+if [[ -n "$STAGE_ONLY" ]]; then
+    exit 0
+fi
+python3 "$DEPLOY_DIR/update.py" install-local "$DEPLOY_DIR"
+
+# ============================================================
+# RESUME INSTALLATION / REUSE PREVIOUS RESULTS
+# ============================================================
+
+python3 -u "$STATE/hyperdrive.py" prepare
+
+# ============================================================
+# INSTALL PERSISTENT SYSTEM SERVICE
+# ============================================================
+
+sudo tee /etc/systemd/system/qwen4-hyperdrive.service >/dev/null <<EOF
+[Unit]
+Description=Qwen4 Hyperdrive Local AI Inference
+After=local-fs.target
+
+[Service]
+Type=simple
+User=$(id -un)
+WorkingDirectory=$HOME
+Environment="HOME=$HOME"
+Environment="OPENBLAS_NUM_THREADS=1"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/usr/bin/python3 "$STATE/hyperdrive.py" serve
+Restart=always
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+sudo systemctl daemon-reload
+sudo systemctl enable qwen4-hyperdrive.service
+sudo systemctl restart qwen4-hyperdrive.service
 
 # ============================================================
 # WAIT FOR SERVICE TO BE INFERENCE-READY
@@ -2238,6 +2666,43 @@ if python3 "$STATE/hyperdrive.py" ready 900; then
     fi
 else
     echo "Service not ready yet. Inspect the logs below."
+fi
+
+# The timer runs user-owned installer payloads, preserving model and settings.
+sudo tee /etc/systemd/system/qwen4-hyperdrive-update.service >/dev/null <<EOF
+[Unit]
+Description=Qwen4 Hyperdrive repository update
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=$(id -un)
+WorkingDirectory=$HOME
+Environment="HOME=$HOME"
+Environment="PYTHONUNBUFFERED=1"
+ExecStart=/usr/bin/python3 "$STATE/update.py" check
+TimeoutStartSec=3000
+EOF
+
+sudo tee /etc/systemd/system/qwen4-hyperdrive-update.timer >/dev/null <<EOF
+[Unit]
+Description=Check for Hyperdrive updates
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=30s
+Unit=qwen4-hyperdrive-update.service
+
+[Install]
+WantedBy=timers.target
+EOF
+
+sudo systemctl daemon-reload
+if [[ "${AUTO_UPDATE:-1}" == 1 ]]; then
+    sudo systemctl enable --now qwen4-hyperdrive-update.timer
+else
+    sudo systemctl disable --now qwen4-hyperdrive-update.timer
 fi
 
 URL="$(python3 "$STATE/hyperdrive.py" endpoint)"
@@ -2286,6 +2751,10 @@ SERVICE MANAGEMENT
     qwen4ctl endpoint
     qwen4ctl enable
     qwen4ctl disable
+    qwen4ctl update
+    qwen4ctl update-status
+    qwen4ctl update-enable
+    qwen4ctl update-disable
 
 SYSTEMD EQUIVALENTS
 ------------------------------------------------------------
