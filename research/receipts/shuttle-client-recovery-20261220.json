@@ -1,5 +1,4 @@
 {
-  "verified_at_utc": "2026-12-20T12:08:00Z",
   "hyperdrive_revision": "3a71f9de1e16b629009f9f17d67113e09866ff2c",
   "runtime_sha256": "b05032bf110b0a194c3a509750504cdf75f3c7e00df78e01c329862f97d47d95",
   "freehand_version": "0.1.24",
@@ -17,5 +16,6 @@
   "health": "ok",
   "timer": "active",
   "continuation_first_request": "accepted by server and entered prompt processing, saved original session without new user message",
-  "performance_claim": "none; client protocol and deployment qualification"
+  "performance_claim": "none; client protocol and deployment qualification",
+  "updater_checked_at_utc": "2026-12-20T12:08:17Z"
 }
