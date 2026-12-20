@@ -33,7 +33,7 @@ int main(int argc, char **argv) {
     params.n_threads_batch = params.n_threads * 2;
     params.type_k = params.type_v = GGML_TYPE_Q8_0;
     params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
-    params.n_rs_seq = 16;
+    params.n_rs_seq = 64;
     auto *ctx = llama_init_from_model(model, params);
     if (!ctx)
         return 4;
@@ -70,7 +70,7 @@ int main(int argc, char **argv) {
         };
         std::vector<Score> baseline;
         std::vector<float> reference_logits(seq.size() * size_t(nv));
-        for (int group : {1, 2, 4, 8, 16}) {
+        for (int group : {1, 2, 4, 8, 16, 32, 64}) {
             llama_set_exact_verification(ctx, false);
             llama_memory_clear(llama_get_memory(ctx), true);
             decode(prefix, 0, n, 0, false);

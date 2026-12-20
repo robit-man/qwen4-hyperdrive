@@ -1,8 +1,34 @@
 diff --git a/common/speculative.cpp b/common/speculative.cpp
-index 79ca8d5..5d2358e 100644
+index 79ca8d5..574aa80 100644
 --- a/common/speculative.cpp
 +++ b/common/speculative.cpp
-@@ -2629,6 +2629,10 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -18,6 +18,7 @@
+ #include <fstream>
+ #include <iomanip>
+ #include <map>
++#include <unordered_map>
+ #include <random>
+ #include <cinttypes>
+ 
+@@ -885,7 +886,7 @@ struct common_speculative_impl_draft_eagle3 : public common_speculative_impl {
+ 
+                 result.push_back(id);
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (params.n_max <= (int) result.size() || (dp.n_max >= 0 && dp.n_max <= (int) result.size())) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2412,7 +2413,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
+                     dp.result_q->emplace_back(cur_p->data, cur_p->data + cur_p->size);
+                 }
+ 
+-                if (params.n_max <= (int) result.size()) {
++                if (params.n_max <= (int) result.size() || (dp.n_max >= 0 && dp.n_max <= (int) result.size())) {
+                     drafting[seq_id] = false;
+                     n_drafting--;
+                     continue;
+@@ -2629,6 +2630,13 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
  
          // consecutive accept rounds with low acceptance fraction (< 0.5)
          int n_low = 0;
@@ -10,20 +36,33 @@ index 79ca8d5..5d2358e 100644
 +        int depth = 4;
 +        int good_rounds = 0;
 +        int cooldown = 0;
++        size_t indexed = 0;
++        std::unordered_map<llama_token, std::vector<size_t>> suffix_positions;
++        bool precise_suffix_accepted = false;
      };
  
      std::vector<seq_info> sinfos;
-@@ -2661,6 +2665,9 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2661,7 +2669,18 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
  
          sinfo.i_last = 0;
          sinfo.n_draft_last = 0;
+-
 +        sinfo.depth = 4;
 +        sinfo.good_rounds = 0;
 +        sinfo.cooldown = 0;
- 
++        sinfo.indexed = 0;
++        sinfo.suffix_positions.clear();
++        sinfo.precise_suffix_accepted = false;
++
++        if (std::getenv("HYPERDRIVE_SUFFIX_DRAFT")) {
++            // The request's committed prompt is the complete search domain.
++            // Begin again on each new request, including compacted histories.
++            return;
++        }
          const size_t n = mod.get_n();
          if (prompt.size() < n) {
-@@ -2694,6 +2701,44 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+             return;
+@@ -2694,6 +2713,77 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
  
          sinfo.n_draft_last = 0;
  
@@ -36,13 +75,26 @@ index 79ca8d5..5d2358e 100644
 +            }
 +            const size_t length = prompt.size();
 +            if (length < 8) return;
++            const bool indexed_suffix = std::getenv("HYPERDRIVE_INDEXED_SUFFIX");
++            const size_t max_match = indexed_suffix ? 64 : 32;
++            if (indexed_suffix) {
++                // Index incremental committed tokens once, rather than scan the
++                // entire context for every draft. Reset on a shorter history.
++                if (length < sinfo.indexed) {
++                    sinfo.suffix_positions.clear();
++                    sinfo.indexed = 0;
++                }
++                while (sinfo.indexed < length) {
++                    sinfo.suffix_positions[prompt[sinfo.indexed]].push_back(sinfo.indexed);
++                    ++sinfo.indexed;
++                }
++            }
 +            size_t best_length = 0, best_end = 0, consensus = 0;
 +            bool ambiguous = false;
-+            const size_t lower = length > 65536 ? length-65536 : 0;
-+            for (size_t end = length-1; end > lower; --end) {
-+                if (prompt[end] != dparams.id_last || end+1 >= length) continue;
++            auto inspect = [&](size_t end) {
++                if (end == 0 || end+1 >= length || prompt[end] != dparams.id_last) return;
 +                size_t match = 1;
-+                while (match < 32 && match <= end && match <= length &&
++                while (match < max_match && match <= end && match <= length &&
 +                       prompt[end-match] == prompt[length-match]) ++match;
 +                if (match > best_length) {
 +                    best_length = match;
@@ -53,9 +105,29 @@ index 79ca8d5..5d2358e 100644
 +                    ++consensus;
 +                    if (prompt[end+1] != prompt[best_end+1]) ambiguous = true;
 +                }
++            };
++            if (indexed_suffix) {
++                const auto found = sinfo.suffix_positions.find(dparams.id_last);
++                if (found == sinfo.suffix_positions.end()) return;
++                // A frequent token can occur thousands of times. Bound lookup
++                // work and verify the actual suffix before proposing anything.
++                const auto & positions = found->second;
++                size_t inspected = 0;
++                for (auto it=positions.rbegin(); it!=positions.rend() && inspected<4096; ++it, ++inspected) {
++                    inspect(*it);
++                }
++            } else {
++                const size_t lower = length > 65536 ? length-65536 : 0;
++                for (size_t end = length-1; end > lower; --end) inspect(end);
 +            }
 +            if (best_length < 4 || (best_length < 8 && (consensus < 2 || ambiguous))) return;
 +            int max_tokens = std::min(params.n_max, sinfo.depth);
++            if (indexed_suffix && best_length >= 16 && !ambiguous) {
++                // Long unambiguous repeats justify more cheap proposals. A
++                // previous accepted full span permits larger verification.
++                max_tokens = std::min(params.n_max, std::max(max_tokens,
++                    sinfo.precise_suffix_accepted ? int(best_length) : 16));
++            }
 +            if (dparams.n_max >= 0) max_tokens = std::min(max_tokens, dparams.n_max);
 +            if (best_length < 8) max_tokens = std::min(max_tokens, 2);
 +            if (max_tokens <= 0) return;
@@ -68,19 +140,25 @@ index 79ca8d5..5d2358e 100644
          const size_t cur_len = prompt.size();
          if (cur_len < mod.get_n()) {
              return;
-@@ -2765,6 +2810,21 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
+@@ -2765,6 +2855,27 @@ struct common_speculative_impl_ngram_mod : public common_speculative_impl {
  
          auto & sinfo = sinfos[seq_id];
  
 +        if (std::getenv("HYPERDRIVE_SUFFIX_DRAFT")) {
 +            if (!sinfo.n_draft_last) return;
 +            if (n_accepted == sinfo.n_draft_last) {
++                if (std::getenv("HYPERDRIVE_INDEXED_SUFFIX")) {
++                    sinfo.precise_suffix_accepted = true;
++                    sinfo.depth = std::min(params.n_max, std::max(sinfo.depth+2, int(n_accepted)*2));
++                    return;
++                }
 +                if (++sinfo.good_rounds >= 2) {
 +                    sinfo.depth = std::min(params.n_max, sinfo.depth+2);
 +                    sinfo.good_rounds = 0;
 +                }
 +            } else if (n_accepted*2 < sinfo.n_draft_last) {
 +                sinfo.good_rounds = 0;
++                sinfo.precise_suffix_accepted = false;
 +                sinfo.depth = std::max(1, sinfo.depth/2);
 +                if (n_accepted == 0) sinfo.cooldown = 4;
 +            }
@@ -103,11 +181,28 @@ index 9a824d4..789584a 100644
  
  #ifndef GGML_MAX_NAME
  #   define GGML_MAX_NAME        64
+diff --git a/ggml/src/ggml-blas/ggml-blas.cpp b/ggml/src/ggml-blas/ggml-blas.cpp
+index 854050c..075478f 100644
+--- a/ggml/src/ggml-blas/ggml-blas.cpp
++++ b/ggml/src/ggml-blas/ggml-blas.cpp
+@@ -412,6 +412,12 @@ static bool ggml_backend_blas_device_supports_op(ggml_backend_dev_t dev, const s
+ 
+         case GGML_OP_MUL_MAT:
+         {
++            // The scheduler can upgrade a user-assigned CPU op because
++            // OpenBLAS and CPU share a host buffer type. A tagged exact
++            // verifier must use the same CPU arithmetic as one-token decode.
++            if (op->op_params[GGML_MUL_MAT_VERIFY_PARAM]) {
++                return false;
++            }
+             // BLAS usually is only faster for large matrices
+             const struct ggml_tensor * src0 = op->src[0];
+             const struct ggml_tensor * src1 = op->src[1];
 diff --git a/ggml/src/ggml-cpu/arch/x86/quants.c b/ggml/src/ggml-cpu/arch/x86/quants.c
-index 72a7519..d6cbf8d 100644
+index 72a7519..0a47dd0 100644
 --- a/ggml/src/ggml-cpu/arch/x86/quants.c
 +++ b/ggml/src/ggml-cpu/arch/x86/quants.c
-@@ -2552,6 +2552,54 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+@@ -2552,6 +2552,97 @@ void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
  #endif
  }
  
@@ -157,22 +252,134 @@ index 72a7519..d6cbf8d 100644
 +    *s0=hsum_float_8(acc0);
 +    *s1=hsum_float_8(acc1);
 +}
++void ggml_vec_dot_q6_K_q8_K_quad(int n, float * const s[4], const void * vx,
++        const void * const vy[4]) {
++    assert(n % QK_K == 0);
++    const block_q6_K * x = vx;
++    const block_q8_K * y[4] = {vy[0],vy[1],vy[2],vy[3]};
++    const __m256i m3 = _mm256_set1_epi8(3);
++    const __m256i m15 = _mm256_set1_epi8(15);
++    __m256 acc[4] = {_mm256_setzero_ps(),_mm256_setzero_ps(),_mm256_setzero_ps(),_mm256_setzero_ps()};
++    for (int i=0;i<n/QK_K;++i) {
++        const float dx=GGML_CPU_FP16_TO_FP32(x[i].d);
++        const __m128i scales=_mm_loadu_si128((const __m128i*)x[i].scales);
++        const __m256i scales16=_mm256_cvtepi8_epi16(scales);
++        __m256i sum[4];
++        for (int a=0;a<4;++a) {
++            sum[a]=_mm256_setzero_si256();
++        }
++        for(int j=0;j<QK_K/128;++j) {
++            const __m256i low0=_mm256_loadu_si256((const __m256i*)(x[i].ql+j*64));
++            const __m256i low1=_mm256_loadu_si256((const __m256i*)(x[i].ql+j*64+32));
++            const __m256i high=_mm256_loadu_si256((const __m256i*)(x[i].qh+j*32));
++            const __m256i q[4]={
++                _mm256_or_si256(_mm256_and_si256(low0,m15),_mm256_slli_epi16(_mm256_and_si256(high,m3),4)),
++                _mm256_or_si256(_mm256_and_si256(low1,m15),_mm256_slli_epi16(_mm256_and_si256(high,_mm256_set1_epi8(12)),2)),
++                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(low0,4),m15),_mm256_and_si256(high,_mm256_set1_epi8(48))),
++                _mm256_or_si256(_mm256_and_si256(_mm256_srli_epi16(low1,4),m15),_mm256_srli_epi16(_mm256_and_si256(high,_mm256_set1_epi8(-64)),2))
++            };
++            for(int k=0;k<4;++k) {
++                const __m256i sc=_mm256_cvtepi8_epi16(_mm_shuffle_epi8(scales,get_scale_shuffle(j*4+k)));
++                const int offset=j*128+k*32;
++                for(int a=0;a<4;++a) {
++                    const __m256i v=_mm256_loadu_si256((const __m256i*)(y[a][i].qs+offset));
++                    sum[a]=_mm256_add_epi32(sum[a],_mm256_madd_epi16(sc,_mm256_maddubs_epi16(q[k],v)));
++                }
++            }
++        }
++        for(int a=0;a<4;++a) {
++            const float d=y[a][i].d*dx;
++            const __m256i sub=_mm256_slli_epi32(_mm256_madd_epi16(_mm256_loadu_si256((const __m256i*)y[a][i].bsums),scales16),5);
++            acc[a]=_mm256_fmadd_ps(_mm256_set1_ps(d),_mm256_cvtepi32_ps(_mm256_sub_epi32(sum[a],sub)),acc[a]);
++        }
++    }
++    for(int a=0;a<4;++a)*s[a]=hsum_float_8(acc[a]);
++}
 +#endif
 +
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
      assert(n % QK_K == 0);
      assert(nrc == 1);
 diff --git a/ggml/src/ggml-cpu/arch/x86/repack.cpp b/ggml/src/ggml-cpu/arch/x86/repack.cpp
-index b048e38..4ff1439 100644
+index b048e38..c197545 100644
 --- a/ggml/src/ggml-cpu/arch/x86/repack.cpp
 +++ b/ggml/src/ggml-cpu/arch/x86/repack.cpp
-@@ -1684,6 +1684,185 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+@@ -1461,7 +1461,8 @@ void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
+     ggml_gemv_q4_0_8x8_q8_0_generic(n, s, bs, vx, vy, nr, nc);
+ }
+ 
+-void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
++template<bool DIRECT>
++static void gemv_q4_K_8x8_impl(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
+     const int qk = QK_K;
+     const int nb = n / qk;
+     const int ncols_interleaved = 8;
+@@ -1622,31 +1623,31 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+                     __m256i iacc_0 = _mm256_setzero_si256();
+                     __m256i iacc_1 = _mm256_setzero_si256();
+ 
+-                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_00 ,_mm256_shuffle_epi32(rhs_vec_4567_00, 177), 170), _mm256_shuffle_epi32(lhs_vec_00, 0)));
+-                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_00, 177) ,rhs_vec_4567_00, 170), _mm256_shuffle_epi32(lhs_vec_00, 85)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_00 : _mm256_blend_epi32(rhs_vec_0123_00 ,_mm256_shuffle_epi32(rhs_vec_4567_00, 177), 170)), _mm256_shuffle_epi32(lhs_vec_00, 0)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_00 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_00, 177) ,rhs_vec_4567_00, 170)), _mm256_shuffle_epi32(lhs_vec_00, 85)));
+ 
+-                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_01 ,_mm256_shuffle_epi32(rhs_vec_4567_01, 177), 170), _mm256_shuffle_epi32(lhs_vec_00, 170)));
+-                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_01, 177) ,rhs_vec_4567_01, 170), _mm256_shuffle_epi32(lhs_vec_00, 255)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_01 : _mm256_blend_epi32(rhs_vec_0123_01 ,_mm256_shuffle_epi32(rhs_vec_4567_01, 177), 170)), _mm256_shuffle_epi32(lhs_vec_00, 170)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_01 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_01, 177) ,rhs_vec_4567_01, 170)), _mm256_shuffle_epi32(lhs_vec_00, 255)));
+ 
+-                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_02 ,_mm256_shuffle_epi32(rhs_vec_4567_02, 177), 170), _mm256_shuffle_epi32(lhs_vec_01, 0)));
+-                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_02, 177) ,rhs_vec_4567_02, 170), _mm256_shuffle_epi32(lhs_vec_01, 85)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_02 : _mm256_blend_epi32(rhs_vec_0123_02 ,_mm256_shuffle_epi32(rhs_vec_4567_02, 177), 170)), _mm256_shuffle_epi32(lhs_vec_01, 0)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_02 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_02, 177) ,rhs_vec_4567_02, 170)), _mm256_shuffle_epi32(lhs_vec_01, 85)));
+ 
+-                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_03 ,_mm256_shuffle_epi32(rhs_vec_4567_03, 177), 170), _mm256_shuffle_epi32(lhs_vec_01, 170)));
+-                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_03, 177) ,rhs_vec_4567_03, 170), _mm256_shuffle_epi32(lhs_vec_01, 255)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_03 : _mm256_blend_epi32(rhs_vec_0123_03 ,_mm256_shuffle_epi32(rhs_vec_4567_03, 177), 170)), _mm256_shuffle_epi32(lhs_vec_01, 170)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_03 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_03, 177) ,rhs_vec_4567_03, 170)), _mm256_shuffle_epi32(lhs_vec_01, 255)));
+ 
+                     iacc_0 = _mm256_madd_epi16(iacc_0, scales_0);
+ 
+-                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_10 ,_mm256_shuffle_epi32(rhs_vec_4567_10, 177), 170), _mm256_shuffle_epi32(lhs_vec_10, 0)));
+-                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_10, 177) ,rhs_vec_4567_10, 170), _mm256_shuffle_epi32(lhs_vec_10, 85)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_10 : _mm256_blend_epi32(rhs_vec_0123_10 ,_mm256_shuffle_epi32(rhs_vec_4567_10, 177), 170)), _mm256_shuffle_epi32(lhs_vec_10, 0)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_10 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_10, 177) ,rhs_vec_4567_10, 170)), _mm256_shuffle_epi32(lhs_vec_10, 85)));
+ 
+-                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_11 ,_mm256_shuffle_epi32(rhs_vec_4567_11, 177), 170), _mm256_shuffle_epi32(lhs_vec_10, 170)));
+-                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_11, 177) ,rhs_vec_4567_11, 170), _mm256_shuffle_epi32(lhs_vec_10, 255)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_11 : _mm256_blend_epi32(rhs_vec_0123_11 ,_mm256_shuffle_epi32(rhs_vec_4567_11, 177), 170)), _mm256_shuffle_epi32(lhs_vec_10, 170)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_11 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_11, 177) ,rhs_vec_4567_11, 170)), _mm256_shuffle_epi32(lhs_vec_10, 255)));
+ 
+-                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_12 ,_mm256_shuffle_epi32(rhs_vec_4567_12, 177), 170), _mm256_shuffle_epi32(lhs_vec_11, 0)));
+-                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_12, 177) ,rhs_vec_4567_12, 170), _mm256_shuffle_epi32(lhs_vec_11, 85)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_12 : _mm256_blend_epi32(rhs_vec_0123_12 ,_mm256_shuffle_epi32(rhs_vec_4567_12, 177), 170)), _mm256_shuffle_epi32(lhs_vec_11, 0)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_12 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_12, 177) ,rhs_vec_4567_12, 170)), _mm256_shuffle_epi32(lhs_vec_11, 85)));
+ 
+-                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_13 ,_mm256_shuffle_epi32(rhs_vec_4567_13, 177), 170), _mm256_shuffle_epi32(lhs_vec_11, 170)));
+-                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_13, 177) ,rhs_vec_4567_13, 170), _mm256_shuffle_epi32(lhs_vec_11, 255)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_13 : _mm256_blend_epi32(rhs_vec_0123_13 ,_mm256_shuffle_epi32(rhs_vec_4567_13, 177), 170)), _mm256_shuffle_epi32(lhs_vec_11, 170)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_13 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_13, 177) ,rhs_vec_4567_13, 170)), _mm256_shuffle_epi32(lhs_vec_11, 255)));
+ 
+                     iacc_1 = _mm256_madd_epi16(iacc_1, scales_1);
+ 
+@@ -1684,6 +1685,219 @@ void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
  #endif
  }
  
++void ggml_gemv_q4_K_8x8_q8_K(int n, float * s, size_t bs, const void * vx, const void * vy, int nr, int nc) {
++#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++        gemv_q4_K_8x8_impl<true>(n,s,bs,vx,vy,nr,nc);
++        return;
++    }
++#endif
++    gemv_q4_K_8x8_impl<false>(n,s,bs,vx,vy,nr,nc);
++}
++
 +#if defined(__AVX2__)
-+void ggml_gemv_q4_K_8x8_pair(int n, float * s0, float * s1, const void * vx,
-+        const void * vy0, const void * vy1, int nc) {
++template<bool DIRECT, int ROWS>
++static void gemv_q4_K_8x8_rows_impl(int n, float * const outputs[ROWS], const void * vx,
++        const void * const vy[ROWS], int nc) {
 +    assert(n % QK_K == 0 && nc % 8 == 0);
 +    const int nb = n / QK_K;
 +    static const uint32_t kmask1 = 0x3f3f3f3f;
@@ -188,20 +395,20 @@ index b048e38..4ff1439 100644
 +    const __m256i m4b = _mm256_set1_epi8(0x0F);
 +
 +    const block_q4_Kx8 * b_ptr_start = (const block_q4_Kx8 *)vx;
-+    const block_q8_K * a_ptr[2] = {(const block_q8_K *)vy0, (const block_q8_K *)vy1};
-+    float * outputs[2] = {s0,s1};
++    const block_q8_K * a_ptr[ROWS];
++    for (int y=0;y<ROWS;++y) a_ptr[y]=(const block_q8_K *)vy[y];
 +
 +    for (int x=0; x<nc/8; ++x) {
 +        const block_q4_Kx8 * b_ptr=b_ptr_start+x*nb;
-+        __m256 acc_row[2]={_mm256_setzero_ps(),_mm256_setzero_ps()};
-+        __m256 acc_min_rows[2]={_mm256_setzero_ps(),_mm256_setzero_ps()};
++        __m256 acc_row[ROWS]={};
++        __m256 acc_min_rows[ROWS]={};
 +        for (int b=0;b<nb;++b) {
 +            const __m256 col_scale_f32=GGML_F32Cx8_REARRANGE_LOAD(b_ptr[b].d,deltamask);
 +            const __m256 col_dmin_f32=GGML_F32Cx8_LOAD(b_ptr[b].dmin);
-+            __m256i iacc_b[2]={_mm256_setzero_si256(),_mm256_setzero_si256()};
-+            __m256i iacc_min_b[2]={_mm256_setzero_si256(),_mm256_setzero_si256()};
-+            __m256i q8s[2];
-+            for(int y=0;y<2;++y) {
++            __m256i iacc_b[ROWS]={};
++            __m256i iacc_min_b[ROWS]={};
++            __m256i q8s[ROWS];
++            for(int y=0;y<ROWS;++y) {
 +                const __m256i q8sums=_mm256_loadu_si256((const __m256i*)a_ptr[y][b].bsums);
 +                __m256i q=_mm256_castsi128_si256(_mm_hadd_epi16(_mm256_castsi256_si128(q8sums),_mm256_extracti128_si256(q8sums,1)));
 +                q8s[y]=_mm256_permute2f128_si256(q,q,0);
@@ -270,7 +477,7 @@ index b048e38..4ff1439 100644
 +                    // Mins of first and second sub block of Q4_K block are arranged side by side
 +                    __m256i mins_01 = _mm256_cvtepu8_epi16(_mm_unpacklo_epi8(_mm_shuffle_epi32(mins_and_scales_0, 78), _mm_shuffle_epi32(mins_and_scales_1, 78)));
 +
-+                for(int y=0;y<2;++y) {
++                for(int y=0;y<ROWS;++y) {
 +                    // Load the two sub block values corresponding to sb in block_q8_K in batches of 16 bytes and replicate the same across 256 bit vector
 +                    __m256i lhs_vec_00 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(a_ptr[y][b].qs + sb * 64)));
 +                    __m256i lhs_vec_01 = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i *)(a_ptr[y][b].qs + 16 + sb * 64)));
@@ -293,31 +500,31 @@ index b048e38..4ff1439 100644
 +                    __m256i iacc_0 = _mm256_setzero_si256();
 +                    __m256i iacc_1 = _mm256_setzero_si256();
 +
-+                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_00 ,_mm256_shuffle_epi32(rhs_vec_4567_00, 177), 170), _mm256_shuffle_epi32(lhs_vec_00, 0)));
-+                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_00, 177) ,rhs_vec_4567_00, 170), _mm256_shuffle_epi32(lhs_vec_00, 85)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_00 : _mm256_blend_epi32(rhs_vec_0123_00 ,_mm256_shuffle_epi32(rhs_vec_4567_00, 177), 170)), _mm256_shuffle_epi32(lhs_vec_00, 0)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_00 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_00, 177) ,rhs_vec_4567_00, 170)), _mm256_shuffle_epi32(lhs_vec_00, 85)));
 +
-+                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_01 ,_mm256_shuffle_epi32(rhs_vec_4567_01, 177), 170), _mm256_shuffle_epi32(lhs_vec_00, 170)));
-+                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_01, 177) ,rhs_vec_4567_01, 170), _mm256_shuffle_epi32(lhs_vec_00, 255)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_01 : _mm256_blend_epi32(rhs_vec_0123_01 ,_mm256_shuffle_epi32(rhs_vec_4567_01, 177), 170)), _mm256_shuffle_epi32(lhs_vec_00, 170)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_01 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_01, 177) ,rhs_vec_4567_01, 170)), _mm256_shuffle_epi32(lhs_vec_00, 255)));
 +
-+                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_02 ,_mm256_shuffle_epi32(rhs_vec_4567_02, 177), 170), _mm256_shuffle_epi32(lhs_vec_01, 0)));
-+                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_02, 177) ,rhs_vec_4567_02, 170), _mm256_shuffle_epi32(lhs_vec_01, 85)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_02 : _mm256_blend_epi32(rhs_vec_0123_02 ,_mm256_shuffle_epi32(rhs_vec_4567_02, 177), 170)), _mm256_shuffle_epi32(lhs_vec_01, 0)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_02 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_02, 177) ,rhs_vec_4567_02, 170)), _mm256_shuffle_epi32(lhs_vec_01, 85)));
 +
-+                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_03 ,_mm256_shuffle_epi32(rhs_vec_4567_03, 177), 170), _mm256_shuffle_epi32(lhs_vec_01, 170)));
-+                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_03, 177) ,rhs_vec_4567_03, 170), _mm256_shuffle_epi32(lhs_vec_01, 255)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_03 : _mm256_blend_epi32(rhs_vec_0123_03 ,_mm256_shuffle_epi32(rhs_vec_4567_03, 177), 170)), _mm256_shuffle_epi32(lhs_vec_01, 170)));
++                    iacc_0 = _mm256_add_epi16(iacc_0, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_03 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_03, 177) ,rhs_vec_4567_03, 170)), _mm256_shuffle_epi32(lhs_vec_01, 255)));
 +
 +                    iacc_0 = _mm256_madd_epi16(iacc_0, scales_0);
 +
-+                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_10 ,_mm256_shuffle_epi32(rhs_vec_4567_10, 177), 170), _mm256_shuffle_epi32(lhs_vec_10, 0)));
-+                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_10, 177) ,rhs_vec_4567_10, 170), _mm256_shuffle_epi32(lhs_vec_10, 85)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_10 : _mm256_blend_epi32(rhs_vec_0123_10 ,_mm256_shuffle_epi32(rhs_vec_4567_10, 177), 170)), _mm256_shuffle_epi32(lhs_vec_10, 0)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_10 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_10, 177) ,rhs_vec_4567_10, 170)), _mm256_shuffle_epi32(lhs_vec_10, 85)));
 +
-+                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_11 ,_mm256_shuffle_epi32(rhs_vec_4567_11, 177), 170), _mm256_shuffle_epi32(lhs_vec_10, 170)));
-+                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_11, 177) ,rhs_vec_4567_11, 170), _mm256_shuffle_epi32(lhs_vec_10, 255)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_11 : _mm256_blend_epi32(rhs_vec_0123_11 ,_mm256_shuffle_epi32(rhs_vec_4567_11, 177), 170)), _mm256_shuffle_epi32(lhs_vec_10, 170)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_11 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_11, 177) ,rhs_vec_4567_11, 170)), _mm256_shuffle_epi32(lhs_vec_10, 255)));
 +
-+                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_12 ,_mm256_shuffle_epi32(rhs_vec_4567_12, 177), 170), _mm256_shuffle_epi32(lhs_vec_11, 0)));
-+                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_12, 177) ,rhs_vec_4567_12, 170), _mm256_shuffle_epi32(lhs_vec_11, 85)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_12 : _mm256_blend_epi32(rhs_vec_0123_12 ,_mm256_shuffle_epi32(rhs_vec_4567_12, 177), 170)), _mm256_shuffle_epi32(lhs_vec_11, 0)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_12 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_12, 177) ,rhs_vec_4567_12, 170)), _mm256_shuffle_epi32(lhs_vec_11, 85)));
 +
-+                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(rhs_vec_0123_13 ,_mm256_shuffle_epi32(rhs_vec_4567_13, 177), 170), _mm256_shuffle_epi32(lhs_vec_11, 170)));
-+                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16(_mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_13, 177) ,rhs_vec_4567_13, 170), _mm256_shuffle_epi32(lhs_vec_11, 255)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_0123_13 : _mm256_blend_epi32(rhs_vec_0123_13 ,_mm256_shuffle_epi32(rhs_vec_4567_13, 177), 170)), _mm256_shuffle_epi32(lhs_vec_11, 170)));
++                    iacc_1 = _mm256_add_epi16(iacc_1, _mm256_maddubs_epi16((DIRECT ? rhs_vec_4567_13 : _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_vec_0123_13, 177) ,rhs_vec_4567_13, 170)), _mm256_shuffle_epi32(lhs_vec_11, 255)));
 +
 +                    iacc_1 = _mm256_madd_epi16(iacc_1, scales_1);
 +
@@ -335,35 +542,316 @@ index b048e38..4ff1439 100644
 +                    iacc_min_b[y] = _mm256_add_epi32(iacc_min_b[y], iacc_min_sb);
 +                }
 +            }
-+            for(int y=0;y<2;++y) {
++            for(int y=0;y<ROWS;++y) {
 +                const __m256 row_scale_f32=_mm256_set1_ps(a_ptr[y][b].d);
 +                acc_row[y]=_mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_b[y]),_mm256_mul_ps(col_scale_f32,row_scale_f32),acc_row[y]);
 +                acc_min_rows[y]=_mm256_fmadd_ps(_mm256_cvtepi32_ps(iacc_min_b[y]),_mm256_mul_ps(col_dmin_f32,row_scale_f32),acc_min_rows[y]);
 +            }
 +        }
-+        for(int y=0;y<2;++y) {
++        for(int y=0;y<ROWS;++y) {
 +            acc_row[y]=_mm256_permutevar8x32_ps(acc_row[y],finalpermutemask);
 +            _mm256_storeu_ps(outputs[y]+x*8,_mm256_sub_ps(acc_row[y],acc_min_rows[y]));
 +        }
 +    }
 +}
++void ggml_gemv_q4_K_8x8_pair(int n, float * s0, float * s1, const void * vx,
++        const void * vy0, const void * vy1, int nc) {
++    float * outputs[2]={s0,s1};
++    const void * inputs[2]={vy0,vy1};
++#if !defined(__AVX512F__) && !defined(__AVXVNNI__)
++    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++        gemv_q4_K_8x8_rows_impl<true,2>(n,outputs,vx,inputs,nc);
++        return;
++    }
++#endif
++    gemv_q4_K_8x8_rows_impl<false,2>(n,outputs,vx,inputs,nc);
++}
++void ggml_gemv_q4_K_8x8_quad(int n, float * const outputs[4], const void * vx,
++        const void * const inputs[4], int nc) {
++#if !defined(__AVX512F__) && !defined(__AVXVNNI__)
++    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++        gemv_q4_K_8x8_rows_impl<true,4>(n,outputs,vx,inputs,nc);
++        return;
++    }
++#endif
++    gemv_q4_K_8x8_rows_impl<false,4>(n,outputs,vx,inputs,nc);
++}
++
 +#endif
 +
  void ggml_gemv_iq4_nl_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc) {
  #if defined(__AVX2__)
      __m256i signextendlut = _mm256_castsi128_si256(_mm_loadu_si128((const __m128i*)kvalues_iq4nl));
+@@ -2247,14 +2461,57 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+                 // Loop to iterate over the eight sub blocks of a super block - two sub blocks are processed per iteration
+                 for (int sb = 0; sb < QK_K / 64; sb++) {
+ 
+-                    const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 32 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 64 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 96 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 128 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 160 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 192 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 224 + sb * 256));
++                    __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + sb * 256));
++
++
++                    __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 32 + sb * 256));
++
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_0,_mm256_shuffle_epi32(rhs_raw_mat_4567_0,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_0,177),rhs_raw_mat_4567_0,170);
++                        rhs_raw_mat_0123_0=old0; rhs_raw_mat_4567_0=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 64 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 96 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_1,_mm256_shuffle_epi32(rhs_raw_mat_4567_1,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_1,177),rhs_raw_mat_4567_1,170);
++                        rhs_raw_mat_0123_1=old0; rhs_raw_mat_4567_1=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 128 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 160 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_2,_mm256_shuffle_epi32(rhs_raw_mat_4567_2,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_2,177),rhs_raw_mat_4567_2,170);
++                        rhs_raw_mat_0123_2=old0; rhs_raw_mat_4567_2=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 192 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 224 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_3,_mm256_shuffle_epi32(rhs_raw_mat_4567_3,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_3,177),rhs_raw_mat_4567_3,170);
++                        rhs_raw_mat_0123_3=old0; rhs_raw_mat_4567_3=old1;
++                    }
++#endif
+ 
+                     const __m256i rhs_raw_mat_89AB_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_1[b].qs + sb * 256));
+                     const __m256i rhs_raw_mat_CDEF_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_1[b].qs + 32 + sb * 256));
+@@ -2610,14 +2867,57 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+                 // Loop to iterate over the eight sub blocks of a super block - two sub blocks are processed per iteration
+                 for (int sb = 0; sb < QK_K / 64; sb++) {
+ 
+-                    const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 32 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 64 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 96 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 128 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 160 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 192 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 224 + sb * 256));
++                    __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + sb * 256));
++
++
++                    __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 32 + sb * 256));
++
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_0,_mm256_shuffle_epi32(rhs_raw_mat_4567_0,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_0,177),rhs_raw_mat_4567_0,170);
++                        rhs_raw_mat_0123_0=old0; rhs_raw_mat_4567_0=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 64 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 96 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_1,_mm256_shuffle_epi32(rhs_raw_mat_4567_1,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_1,177),rhs_raw_mat_4567_1,170);
++                        rhs_raw_mat_0123_1=old0; rhs_raw_mat_4567_1=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 128 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 160 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_2,_mm256_shuffle_epi32(rhs_raw_mat_4567_2,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_2,177),rhs_raw_mat_4567_2,170);
++                        rhs_raw_mat_0123_2=old0; rhs_raw_mat_4567_2=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 192 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i * )(b_ptr_0[b].qs + 224 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_3,_mm256_shuffle_epi32(rhs_raw_mat_4567_3,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_3,177),rhs_raw_mat_4567_3,170);
++                        rhs_raw_mat_0123_3=old0; rhs_raw_mat_4567_3=old1;
++                    }
++#endif
+ 
+                     const __m256i rhs_raw_mat_89AB_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_1[b].qs + sb * 256));
+                     const __m256i rhs_raw_mat_CDEF_0 = _mm256_loadu_si256((const __m256i * )(b_ptr_1[b].qs + 32 + sb * 256));
+@@ -2984,14 +3284,54 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+                 for (int sb = 0; sb < QK_K / 64; sb++) {
+ 
+                     // Load the eight block_q4_K for two sub blocks quantized values interleaved with each other in chunks of eight bytes - B0,B1 ....B6,B7
+-                    const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 32 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 64 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 96 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 128 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 160 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 192 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 224 + sb * 256));
++                    __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 32 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_0,_mm256_shuffle_epi32(rhs_raw_mat_4567_0,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_0,177),rhs_raw_mat_4567_0,170);
++                        rhs_raw_mat_0123_0=old0; rhs_raw_mat_4567_0=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 64 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 96 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_1,_mm256_shuffle_epi32(rhs_raw_mat_4567_1,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_1,177),rhs_raw_mat_4567_1,170);
++                        rhs_raw_mat_0123_1=old0; rhs_raw_mat_4567_1=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 128 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 160 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_2,_mm256_shuffle_epi32(rhs_raw_mat_4567_2,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_2,177),rhs_raw_mat_4567_2,170);
++                        rhs_raw_mat_0123_2=old0; rhs_raw_mat_4567_2=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 192 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 224 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_3,_mm256_shuffle_epi32(rhs_raw_mat_4567_3,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_3,177),rhs_raw_mat_4567_3,170);
++                        rhs_raw_mat_0123_3=old0; rhs_raw_mat_4567_3=old1;
++                    }
++#endif
+ 
+                     // Save the values in the following vectors in the formats B0B1B4B5, B2B3B6B7 for further processing and storing of values
+                     const __m256i rhs_raw_mat_0145_0 = _mm256_blend_epi32(rhs_raw_mat_0123_0, _mm256_permutevar8x32_epi32(rhs_raw_mat_4567_0, requiredOrder), 240);
+@@ -3317,14 +3657,54 @@ void ggml_gemm_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const vo
+                 for (int sb = 0; sb < QK_K / 64; sb++) {
+ 
+                     // Load the eight block_q4_k for two sub blocks quantized values interleaved with each other in chunks of eight bytes - B0,B1 ....B6,B7
+-                    const __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 32 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 64 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 96 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 128 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 160 + sb * 256));
+-                    const __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 192 + sb * 256));
+-                    const __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 224 + sb * 256));
++                    __m256i rhs_raw_mat_0123_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_0 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 32 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_0,_mm256_shuffle_epi32(rhs_raw_mat_4567_0,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_0,177),rhs_raw_mat_4567_0,170);
++                        rhs_raw_mat_0123_0=old0; rhs_raw_mat_4567_0=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 64 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_1 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 96 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_1,_mm256_shuffle_epi32(rhs_raw_mat_4567_1,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_1,177),rhs_raw_mat_4567_1,170);
++                        rhs_raw_mat_0123_1=old0; rhs_raw_mat_4567_1=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 128 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_2 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 160 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_2,_mm256_shuffle_epi32(rhs_raw_mat_4567_2,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_2,177),rhs_raw_mat_4567_2,170);
++                        rhs_raw_mat_0123_2=old0; rhs_raw_mat_4567_2=old1;
++                    }
++#endif
++                    __m256i rhs_raw_mat_0123_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 192 + sb * 256));
++
++                    __m256i rhs_raw_mat_4567_3 = _mm256_loadu_si256((const __m256i * )(b_ptr[b].qs + 224 + sb * 256));
++
++                    #if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++
++                    if (getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++                        const __m256i old0 = _mm256_blend_epi32(rhs_raw_mat_0123_3,_mm256_shuffle_epi32(rhs_raw_mat_4567_3,177),170);
++                        const __m256i old1 = _mm256_blend_epi32(_mm256_shuffle_epi32(rhs_raw_mat_0123_3,177),rhs_raw_mat_4567_3,170);
++                        rhs_raw_mat_0123_3=old0; rhs_raw_mat_4567_3=old1;
++                    }
++#endif
+ 
+                     // Save the values in the following vectors in the formats B0B1B4B5, B2B3B6B7 for further processing and storing of values
+                     const __m256i rhs_raw_mat_0145_0 = _mm256_blend_epi32(rhs_raw_mat_0123_0, _mm256_permutevar8x32_epi32(rhs_raw_mat_4567_0, requiredOrder), 240);
 diff --git a/ggml/src/ggml-cpu/ggml-cpu.c b/ggml/src/ggml-cpu/ggml-cpu.c
-index dc1a349..04c6aa7 100644
+index dc1a349..64dd7fa 100644
 --- a/ggml/src/ggml-cpu/ggml-cpu.c
 +++ b/ggml/src/ggml-cpu/ggml-cpu.c
-@@ -1239,6 +1239,55 @@ static void ggml_compute_forward_mul_mat_one_chunk(
+@@ -1239,6 +1239,69 @@ static void ggml_compute_forward_mul_mat_one_chunk(
      assert(ne12 % ne02 == 0);
      assert(ne13 % ne03 == 0);
  
 +#if defined(__AVX2__) && !defined(__AVX512F__)
 +    if (type == GGML_TYPE_F32 && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
 +        num_rows_per_vec_dot == 1 && ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-+        ir1_end-ir1_start >= 2 && ir1_end-ir1_start <= 16 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_F32"))) {
++        ir1_end-ir1_start >= 2 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_F32"))) {
 +        for(int64_t first=ir0_start;first<ir0_end;first+=16) {
 +            for(int64_t col=ir1_start;col<ir1_end;col+=2) {
 +                const float * y0=(const float *)((const char *)src1->data+col*nb11);
@@ -387,10 +875,24 @@ index dc1a349..04c6aa7 100644
 +#if defined(__AVX2__)
 +    if (type == GGML_TYPE_Q6_K && dst->type == GGML_TYPE_F32 && num_rows_per_vec_dot == 1 &&
 +        ne02 == 1 && ne03 == 1 && ne12 == 1 && ne13 == 1 &&
-+        ir1_end - ir1_start >= 2 && ir1_end - ir1_start <= 16 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q6"))) {
++        ir1_end - ir1_start >= 2 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q6"))) {
 +        const size_t stride = src1_cont || src1->type != vec_dot_type ? row_size : nb11;
 +        for (int64_t first = ir0_start; first < ir0_end; first += 16) {
 +            for (int64_t col = ir1_start; col < ir1_end; col += 2) {
++                if (col+3 < ir1_end && getenv("HYPERDRIVE_QUAD_Q6")) {
++                    const void * ys[4];
++                    float * ds[4];
++                    for(int a=0;a<4;++a) {
++                        ys[a]=(const char *)wdata+(col+a)*stride;
++                        ds[a]=(float *)((char *)dst->data+(col+a)*nb1);
++                    }
++                    for(int64_t row=first;row<MIN(first+16,ir0_end);++row) {
++                        float * ss[4]={ds[0]+row,ds[1]+row,ds[2]+row,ds[3]+row};
++                        ggml_vec_dot_q6_K_q8_K_quad(ne00,ss,(const char *)src0->data+row*nb01,ys);
++                    }
++                    col+=2;
++                    continue;
++                }
 +                const char * y0 = (const char *)wdata + col*stride;
 +                float * d0 = (float *)((char *)dst->data + col*nb1);
 +                for (int64_t row = first; row < MIN(first+16,ir0_end); ++row) {
@@ -412,7 +914,7 @@ index dc1a349..04c6aa7 100644
      // block-tiling attempt
      const int64_t blck_0 = 16;
      const int64_t blck_1 = 16;
-@@ -1372,8 +1421,11 @@ void ggml_compute_forward_mul_mat(
+@@ -1372,8 +1435,11 @@ void ggml_compute_forward_mul_mat(
          return;
      }
  
@@ -421,12 +923,12 @@ index dc1a349..04c6aa7 100644
 +    // Small verification batches can use the same vector arithmetic as
 +    // single-token inference. In Qwen4, router rounding differences can
 +    // change selected experts and amplify through later blocks.
-+    const bool exact_verify = src1->ne[1] > 1 && src1->ne[1] <= 16 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM];
++    const bool exact_verify = src1->ne[1] > 1 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM];
 +    if (!exact_verify && ggml_compute_forward_mul_mat_tiled(params, dst)) {
          ggml_compute_forward_mul_mat_scale(params, dst);
          return;
      }
-@@ -1417,7 +1469,7 @@ void ggml_compute_forward_mul_mat(
+@@ -1417,7 +1483,7 @@ void ggml_compute_forward_mul_mat(
  
      const bool src1_cont = ggml_is_contiguous(src1);
  
@@ -435,7 +937,7 @@ index dc1a349..04c6aa7 100644
          for (int64_t i13 = 0; i13 < ne13; i13++)
              for (int64_t i12 = 0; i12 < ne12; i12++)
                  if (!llamafile_sgemm(params,
-@@ -1495,7 +1547,7 @@ UseGgmlGemm1:;
+@@ -1495,7 +1561,7 @@ UseGgmlGemm1:;
      ggml_barrier(params->threadpool);
  
  #if GGML_USE_LLAMAFILE
@@ -444,15 +946,31 @@ index dc1a349..04c6aa7 100644
          const void* wdata = (src1->type == vec_dot_type) ? src1->data : params->wdata;
          const size_t row_size = ggml_row_size(vec_dot_type, ne10);
  
-@@ -1627,6 +1679,31 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
+@@ -1627,6 +1693,47 @@ static void ggml_compute_forward_mul_mat_id_one_chunk(
      // stores the result: F32 is copied, BF16 is rounded
      ggml_from_float_t const from_float_dst = type_traits_cpu[dst->type].from_float;
  
 +#if defined(__AVX2__)
 +    if (type == GGML_TYPE_Q6_K && dst->type == GGML_TYPE_F32 && ir1_end-ir1_start >= 2 &&
-+        ir1_end-ir1_start <= 16 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q6"))) {
++        (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q6"))) {
 +        for (int64_t first = ir0_start; first < ir0_end; first += 16) {
 +            for (int64_t ir1 = ir1_start; ir1 < ir1_end; ir1 += 2) {
++                if (ir1+3 < ir1_end && getenv("HYPERDRIVE_QUAD_Q6")) {
++                    const void * inputs[4];
++                    float * outputs[4];
++                    for (int a=0;a<4;++a) {
++                        const struct mmid_row_mapping m=MMID_MATRIX_ROW(cur_a,ir1+a);
++                        inputs[a]=(const char *)wdata+((src1_cont || src1->type != vec_dot_type) ?
++                            ((m.i1 % ne11)+m.i2*ne11)*row_size : (m.i1 % ne11)*nb11+m.i2*nb12);
++                        outputs[a]=(float *)((char *)dst->data+m.i1*nb1+m.i2*nb2);
++                    }
++                    for (int64_t row=first;row<MIN(first+16,ir0_end);++row) {
++                        float * out[4]={outputs[0]+row,outputs[1]+row,outputs[2]+row,outputs[3]+row};
++                        ggml_vec_dot_q6_K_q8_K_quad(ne00,out,src0_cur+row*nb01,inputs);
++                    }
++                    ir1+=2;
++                    continue;
++                }
 +                const struct mmid_row_mapping ma = MMID_MATRIX_ROW(cur_a,ir1);
 +                const char * y0 = (const char *)wdata + ((src1_cont || src1->type != vec_dot_type) ?
 +                    ((ma.i1 % ne11) + ma.i2*ne11)*row_size : (ma.i1 % ne11)*nb11+ma.i2*nb12);
@@ -476,22 +994,37 @@ index dc1a349..04c6aa7 100644
      const int64_t blck_0 = 16;
      const int64_t blck_1 = 16;
  
+@@ -1879,6 +1986,13 @@ static void ggml_compute_forward_mul_mat_id(
+         const int64_t nr0 = ne01;
+         const int64_t nr1 = cne1;
+ 
++        if (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_STATIC_EXPERTS")) {
++            const int64_t start=ith*nr0/nth, end=(ith+1)*nr0/nth;
++            ggml_compute_forward_mul_mat_id_one_chunk(dst,src0,src1,ids,cur_a,start,end,0,nr1,
++                    src0_cur,matrix_rows,row_size,src1_cont,wdata);
++            continue;
++        }
++
+         int chunk_size = 16;
+         if (nr0 == 1 || nr1 == 1) {
+             chunk_size = 64;
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
-index a3059af..dc2624e 100644
+index a3059af..231d3cb 100644
 --- a/ggml/src/ggml-cpu/quants.h
 +++ b/ggml/src/ggml-cpu/quants.h
-@@ -56,6 +56,9 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
+@@ -56,6 +56,10 @@ void ggml_vec_dot_q2_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const voi
  void ggml_vec_dot_q3_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q4_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  void ggml_vec_dot_q5_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 +#if defined(__AVX2__)
++void ggml_vec_dot_q6_K_q8_K_quad(int n, float * const s[4], const void * x, const void * const y[4]);
 +void ggml_vec_dot_q6_K_q8_K_pair(int n, float * s0, float * s1, const void * x, const void * y0, const void * y1);
 +#endif
  void ggml_vec_dot_q6_K_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
  
  void ggml_vec_dot_tq1_0_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc);
 diff --git a/ggml/src/ggml-cpu/repack.cpp b/ggml/src/ggml-cpu/repack.cpp
-index 6624398..2c88e10 100644
+index 6624398..9c13c71 100644
 --- a/ggml/src/ggml-cpu/repack.cpp
 +++ b/ggml/src/ggml-cpu/repack.cpp
 @@ -12,6 +12,7 @@
@@ -502,11 +1035,36 @@ index 6624398..2c88e10 100644
  #include <cstring>
  #include <cassert>
  #include <cstdio>  // for GGML_ASSERT
-@@ -4633,6 +4634,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -3198,6 +3199,24 @@ static block_q4_Kx8 make_block_q4_Kx8(block_q4_K * in, unsigned int blck_size_in
+         memcpy(&out.qs[dst_offset], &elems, blck_size_interleave);
+     }
+ 
++#if defined(__AVX2__) && !defined(__AVX512F__) && !defined(__AVXVNNI__)
++    if (blck_size_interleave == 8 && std::getenv("HYPERDRIVE_Q4_DIRECT_LAYOUT")) {
++        // Store the same packed bytes in the lane order consumed by AVX2 GEMV.
++        // This permutation is its own inverse; GEMM can recover the old layout.
++        for (size_t offset = 0; offset < sizeof(out.qs); offset += 64) {
++            uint32_t a[8], b[8], c[8], d[8];
++            memcpy(a, out.qs + offset, sizeof(a));
++            memcpy(b, out.qs + offset + sizeof(a), sizeof(b));
++            for (int i = 0; i < 8; i += 2) {
++                c[i] = a[i]; c[i+1] = b[i];
++                d[i] = a[i+1]; d[i+1] = b[i+1];
++            }
++            memcpy(out.qs + offset, c, sizeof(c));
++            memcpy(out.qs + offset + sizeof(c), d, sizeof(d));
++        }
++    }
++#endif
++
+     // The below logic is designed so as to unpack and rearrange scales and mins values in Q4_K
+     // Currently the Q4_K structure has 8 scales and 8 mins packed in 12 bytes ( 6 bits for each value)
+     // The output Q4_Kx8 structure has 96 bytes
+@@ -4633,6 +4652,43 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
          GGML_ASSERT(src1_ptr + src1_col_stride * nrows <= (const char *) params->wdata + params->wsize);
  
-+        if (nrows > 1 && nrows <= 16 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM]) {
++        if (nrows > 1 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM]) {
 +            // Run the same GEMV quantization and accumulation per token with
 +            // a weight tile small enough to stay in private CPU cache.
 +            const int64_t tile = std::max<int64_t>(NB_COLS, int64_t(96*1024 / nb01 / NB_COLS)*NB_COLS);
@@ -515,6 +1073,17 @@ index 6624398..2c88e10 100644
 +                for (int64_t iter = 0; iter < nrows; ++iter) {
 +#if defined(__AVX2__)
 +                    if constexpr (std::is_same_v<BLOC_TYPE,block_q4_K> && INTER_SIZE == 8 && NB_COLS == 8 && PARAM_TYPE == GGML_TYPE_Q8_K) {
++                        if (iter+3 < nrows && getenv("HYPERDRIVE_QUAD_Q4")) {
++                            float * outputs[4];
++                            const void * inputs[4];
++                            for (int a=0;a<4;++a) {
++                                outputs[a]=(float *)(dst_ptr+(iter+a)*nb1)+col;
++                                inputs[a]=src1_ptr+(iter+a)*src1_col_stride;
++                            }
++                            ggml_gemv_q4_K_8x8_quad(ne00,outputs,src0_ptr+col*nb01,inputs,width);
++                            iter+=3;
++                            continue;
++                        }
 +                        if (iter+1 < nrows && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q4"))) {
 +                            ggml_gemv_q4_K_8x8_pair(ne00,
 +                                (float *)(dst_ptr+iter*nb1)+col,(float *)(dst_ptr+(iter+1)*nb1)+col,
@@ -535,12 +1104,12 @@ index 6624398..2c88e10 100644
          // If there are more than three rows in src1, use gemm; otherwise, use gemv.
          if (nrows > 3) {
              gemm<BLOC_TYPE, INTER_SIZE, NB_COLS, PARAM_TYPE>(ne00, (float *) (dst_ptr) + src0_start, nb1 / nb0,
-@@ -4693,12 +4720,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4693,12 +4749,13 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
              char * data_ptr  = (char *) src1->data + i12 * nb12;
              char * wdata_ptr = wdata + i12 * nbw2;
  
 -            for (int64_t i11 = ith * 4; i11 < ne11 - ne11 % 4; i11 += nth * 4) {
-+            const bool verify = ne11 > 1 && ne11 <= 16 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM];
++            const bool verify = ne11 > 1 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM];
 +            for (int64_t i11 = ith * 4; !verify && i11 < ne11 - ne11 % 4; i11 += nth * 4) {
                  ggml_quantize_mat_t<INTER_SIZE, PARAM_TYPE>((float *) (data_ptr + i11 * nb11),
                                                              (void *) (wdata_ptr + i11 * nbw1), 4, ne10);
@@ -551,12 +1120,24 @@ index 6624398..2c88e10 100644
              for (int64_t i11 = i11_processed + ith; i11 < ne11; i11 += nth) {
                  from_float((float *) (data_ptr + i11 * nb11), (void *) (wdata_ptr + i11 * nbw1), ne10);
              }
-@@ -4909,6 +4937,20 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
+@@ -4909,6 +4966,32 @@ template <typename BLOC_TYPE, int64_t INTER_SIZE, int64_t NB_COLS, ggml_type PAR
  
                  const auto * src1_col = (const char *) wdata + (i11 * nbw1 + i12 * nbw2);
  
 +#if defined(__AVX2__)
 +                if constexpr (std::is_same_v<BLOC_TYPE,block_q4_K> && INTER_SIZE == 8 && NB_COLS == 8 && PARAM_TYPE == GGML_TYPE_Q8_K) {
++                    if (ir1+3 < nr1 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_QUAD_Q4")) {
++                        float * outputs[4];
++                        const void * inputs[4];
++                        for (int a=0;a<4;++a) {
++                            const struct mmid_row_mapping m=MMID_MATRIX_ROW(cur_a,ir1+a);
++                            inputs[a]=(const char *)wdata+(m.i1 % ne11)*nbw1+m.i2*nbw2;
++                            outputs[a]=(float *)((char *)dst->data+m.i1*nb1+m.i2*nb2)+src0_cur_start;
++                        }
++                        ggml_gemv_q4_K_8x8_quad(ne00,outputs,src0_cur+src0_cur_start*nb01,inputs,src0_cur_end-src0_cur_start);
++                        ir1+=3;
++                        continue;
++                    }
 +                    if (ir1+1 < nr1 && (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] && getenv("HYPERDRIVE_PAIR_Q4"))) {
 +                        const struct mmid_row_mapping next = MMID_MATRIX_ROW(cur_a,ir1+1);
 +                        const auto * y1 = (const char *)wdata + (next.i1 % ne11)*nbw1 + next.i2*nbw2;
@@ -573,21 +1154,22 @@ index 6624398..2c88e10 100644
                      ne00, (float *) ((char *) dst->data + (i1 * nb1 + i2 * nb2)) + src0_cur_start, ne01,
                      src0_cur + src0_cur_start * nb01, src1_col, 1, src0_cur_end - src0_cur_start);
 diff --git a/ggml/src/ggml-cpu/repack.h b/ggml/src/ggml-cpu/repack.h
-index fc6715c..9f6ce8a 100644
+index fc6715c..63052d9 100644
 --- a/ggml/src/ggml-cpu/repack.h
 +++ b/ggml/src/ggml-cpu/repack.h
-@@ -153,6 +153,9 @@ void ggml_gemv_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
+@@ -153,6 +153,10 @@ void ggml_gemv_q4_0_4x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const vo
  void ggml_gemv_q4_0_8x8_q8_0(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
  void ggml_gemv_q2_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
  void ggml_gemv_q4_K_8x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 +#if defined(__AVX2__)
++void ggml_gemv_q4_K_8x8_quad(int n, float * const outputs[4], const void * x, const void * const inputs[4], int nc);
 +void ggml_gemv_q4_K_8x8_pair(int n, float * s0, float * s1, const void * x, const void * y0, const void * y1, int nc);
 +#endif
  void ggml_gemv_q4_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
  void ggml_gemv_q5_K_8x4_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
  void ggml_gemv_q5_K_8x8_q8_K(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, const void * GGML_RESTRICT vy, int nr, int nc);
 diff --git a/ggml/src/ggml-cpu/tiled/tiled.cpp b/ggml/src/ggml-cpu/tiled/tiled.cpp
-index 16465ac..d6e3965 100644
+index 16465ac..bf74aa4 100644
 --- a/ggml/src/ggml-cpu/tiled/tiled.cpp
 +++ b/ggml/src/ggml-cpu/tiled/tiled.cpp
 @@ -1242,7 +1242,7 @@ bool ggml_compute_forward_mul_mat_id_tiled(
@@ -595,7 +1177,7 @@ index 16465ac..d6e3965 100644
      }
      // profitability is per expert: the rows routed to this expert
 -    if (!ggml_tiled_min_batch(cne1)) {
-+    if ((cne1 <= 16 && dst->op_params[GGML_MUL_MAT_VERIFY_PARAM]) || !ggml_tiled_min_batch(cne1)) {
++    if (dst->op_params[GGML_MUL_MAT_VERIFY_PARAM] || !ggml_tiled_min_batch(cne1)) {
          return false;
      }
      return ggml_tiled_matmul_type_dispatch(params, dst, expert_rows, cur_a, cne1, scratch);
@@ -660,10 +1242,66 @@ index a827f52..7679320 100644
  
      // Get the input embeddings of a specific layer, mirroring llama_get_embeddings()
 diff --git a/src/llama-context.cpp b/src/llama-context.cpp
-index 454d4fe..1f2129e 100644
+index 454d4fe..1533ed2 100644
 --- a/src/llama-context.cpp
 +++ b/src/llama-context.cpp
-@@ -3467,6 +3467,16 @@ ggml_status llama_context::graph_compute(
+@@ -2110,8 +2110,21 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+     // in order to correctly reuse a graph, it's full topology has to be uniquely determined by these parameters
+     const auto gparams = graph_params(res, ubatch, mctx, gtype);
+ 
++    // At 32 or more rows, CPU-only models can be assigned to the BLAS
++    // accelerator. A verification graph has different arithmetic and must
++    // not reuse a normal prefill graph with the same batch shape.
++    bool verification_mode_matches = true;
++    if (exact_verification_used && gf_res_prev_active == res && model.n_gpu_layers() == 0 && ubatch.n_tokens >= 32) {
++        for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
++            const ggml_tensor * node = ggml_graph_node(gf, i);
++            if (node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) {
++                verification_mode_matches = bool(node->op_params[GGML_MUL_MAT_VERIFY_PARAM]) == exact_verification;
++                break;
++            }
++        }
++    }
+     // the graph is no longer allocated if a context that shares the compute buffers reallocated them
+-    if (!graph_reuse_disable && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
++    if (!graph_reuse_disable && verification_mode_matches && gf_res_prev_active == res && res->can_reuse(gparams) && ggml_backend_sched_can_reuse(sched.get())) {
+         //LLAMA_LOG_DEBUG("%s: reusing previous graph\n", __func__);
+ 
+         n_reused++;
+@@ -2139,6 +2152,16 @@ llm_graph_result * llama_context::process_ubatch(const llama_ubatch & ubatch, ll
+             return nullptr;
+         }
+ 
++        if (exact_verification && backend_cpu && model.n_gpu_layers() == 0 && ubatch.n_tokens >= 32) {
++            for (int i = 0; i < ggml_graph_n_nodes(gf); ++i) {
++                ggml_tensor * node = ggml_graph_node(gf, i);
++                if ((node->op == GGML_OP_MUL_MAT || node->op == GGML_OP_MUL_MAT_ID) &&
++                        ggml_backend_supports_op(backend_cpu, node)) {
++                    node->op_params[GGML_MUL_MAT_VERIFY_PARAM] = 1;
++                    ggml_backend_sched_set_tensor_backend(sched.get(), node, backend_cpu);
++                }
++            }
++        }
+         if (!ggml_backend_sched_alloc_graph(sched.get(), gf)) {
+             LLAMA_LOG_ERROR("%s: failed to allocate graph\n", __func__);
+             // a failed allocation can free the compute buffer, and a new one at the same address does not hold the MoE cache banks
+@@ -3450,6 +3473,15 @@ ggml_status llama_context::graph_compute(
+                    bool   batched) {
+     int n_threads        = batched ? cparams.n_threads_batch : cparams.n_threads;
+     ggml_threadpool_t tp = batched ? threadpool_batch        : threadpool;
++    if (exact_verification) {
++        if (const char * value = std::getenv("HYPERDRIVE_VERIFY_THREADS")) {
++            const int requested = std::atoi(value);
++            if (requested > 0 && requested <= cparams.n_threads_batch) {
++                n_threads = requested;
++                if (requested == cparams.n_threads) tp = threadpool;
++            }
++        }
++    }
+ 
+     decltype(ggml_threadpool_pause) * pause_fn = nullptr;
+ 
+@@ -3467,6 +3499,16 @@ ggml_status llama_context::graph_compute(
          set_n_threads_fn.second(set_n_threads_fn.first, n_threads);
      }
  
@@ -680,7 +1318,7 @@ index 454d4fe..1f2129e 100644
      copy_experts.reset();
  
      auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
-@@ -5177,6 +5187,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
+@@ -5177,6 +5219,10 @@ bool llama_supports_embd_row(const llama_context * ctx) {
      return ctx->supports_embd_row();
  }
  
@@ -816,7 +1454,7 @@ index cecc04e..c994425 100644
          // Self-attention with concatenated input
          ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur);
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f485d91..fe96fc5 100644
+index f485d91..4f485b0 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -6,6 +6,7 @@
@@ -827,7 +1465,57 @@ index f485d91..fe96fc5 100644
  
  // bad metadata must be catchable: GGML_ASSERT aborts the whole process
  static void qwen4exp_require_nonzero(const llama_model_loader & ml, llm_kv kid, uint32_t value) {
-@@ -728,7 +729,29 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+@@ -208,8 +209,18 @@ void llama_model_qwen4exp::load_arch_tensors(llama_model_loader & ml) {
+     hc_head_up   = create_tensor(tn(LLM_TENSOR_HC_HEAD_UP,   "weight"), { hc_lr, hc_dim }, trunk_flags);
+ 
+     if (has_lm_head()) {
+-        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, n_vocab }, TENSOR_NOT_REQUIRED);
+-        if (output == NULL) {
++        const auto * map = ml.get_tensor_meta(tn(LLM_TENSOR_D2T).str().c_str());
++        if (map && (!(trunk_flags & TENSOR_NOT_REQUIRED) || !ml.load_mtp)) {
++            throw std::runtime_error("A restricted vocabulary is supported only for a detached MTP draft");
++        }
++        const int64_t output_vocab = map ? map->ne[0] : n_vocab;
++        if (map && (map->type != GGML_TYPE_I64 || output_vocab <= 0 || output_vocab > n_vocab)) {
++            throw std::runtime_error("Invalid MTP draft vocabulary mapping");
++        }
++        output = create_tensor(tn(LLM_TENSOR_OUTPUT, "weight"), { n_embd, output_vocab }, map ? 0 : TENSOR_NOT_REQUIRED);
++        if (map) {
++            d2t = create_tensor(tn(LLM_TENSOR_D2T), { output_vocab }, 0);
++        } else if (output == NULL) {
+             output = create_tensor(tn(LLM_TENSOR_TOKEN_EMBD, "weight"), { n_embd, n_vocab }, TENSOR_DUPLICATED);
+         }
+     }
+@@ -688,7 +699,6 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     }
+ 
+     ggml_tensor * inp_pos     = build_inp_pos();
+-    ggml_tensor * inp_out_ids = build_inp_out_ids();
+ 
+     ggml_tensor * h_norm = build_norm(h, layer.nextn.hnorm, nullptr, LLM_NORM_RMS, il);
+     h_norm = ggml_reshape_3d(ctx0, h_norm, n_embd, hc, n_tokens);
+@@ -707,6 +717,12 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     hc_mix attn_mix = build_hc_mix(res_hc, layer.hc_attn_norm, layer.hc_attn_down, layer.hc_attn_up, layer.hc_attn_inject, layer.hc_attn_down_inject, il);
+     ggml_tensor * cur    = attn_mix.cur;
+     cur    = build_layer_attn(inp_hyb->get_attn(), mctx_hyb, inp_kpool, cur, inp_pos, il);
++    // Catch-up uses exact target hidden rows and needs only the draft layer's
++    // attention/indexer cache writes. Those nodes are already expanded by the
++    // attention builder. No next-draft state or logits are consumed here.
++    if (n_outputs == 0 && cparams.embeddings_nextn_masked && std::getenv("HYPERDRIVE_MTP_CACHE_ONLY")) {
++        return;
++    }
+     res_hc = build_hc_combine(res_hc, cur, attn_mix.inject, il);
+ 
+     hc_mix ffn_mix = build_hc_mix(res_hc, layer.hc_ffn_norm, layer.hc_ffn_down, layer.hc_ffn_up, layer.hc_ffn_inject, layer.hc_ffn_down_inject, il);
+@@ -714,6 +730,7 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
+     cur    = build_layer_ffn(cur, il);
+     res_hc = build_hc_combine(res_hc, cur, ffn_mix.inject, il);
+ 
++    ggml_tensor * inp_out_ids = build_inp_out_ids();
+     // the next draft step reads this residual as its h
+     ggml_tensor * flat     = ggml_reshape_2d(ctx0, res_hc, n_embd*hc, n_tokens);
+     ggml_tensor * flat_out = inp_out_ids ? ggml_get_rows(ctx0, flat, inp_out_ids) : flat;
+@@ -728,7 +745,38 @@ llama_model_qwen4exp::graph_mtp::graph_mtp(const llm_graph_params & params) :
      cb(cur, "result_norm", -1);
      res->t_embd = cur;
  
@@ -844,7 +1532,16 @@ index f485d91..fe96fc5 100644
 +            draft_vocab = std::min<int64_t>(draft_vocab, requested);
 +        }
 +    }
-+    if (draft_vocab < model.output->ne[1]) {
++    if (model.d2t) {
++        cur = build_lora_mm(model.output, cur);
++        const int64_t vocab = model.vocab.n_tokens();
++        const int64_t n_outputs = cur->ne[1];
++        const int64_t n_draft = cur->ne[0];
++        ggml_tensor * logits = ggml_fill(ctx0, ggml_new_tensor_3d(ctx0, GGML_TYPE_F32, 1, vocab, n_outputs), -INFINITY);
++        cur = ggml_set_rows(ctx0, logits, ggml_reshape_3d(ctx0, cur, 1, n_draft, n_outputs),
++                ggml_reshape_3d(ctx0, model.d2t, n_draft, 1, 1));
++        cur = ggml_reshape_2d(ctx0, cur, vocab, n_outputs);
++    } else if (draft_vocab < model.output->ne[1]) {
 +        const int64_t vocab = model.output->ne[1];
 +        ggml_tensor * head = ggml_view_2d(ctx0, model.output, model.output->ne[0],
 +                draft_vocab, model.output->nb[1], 0);
@@ -859,15 +1556,95 @@ index f485d91..fe96fc5 100644
      res->t_logits = cur;
  }
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
-index 7907794..dca403f 100644
+index 7907794..2cf0e2e 100644
 --- a/tools/server/server-context.cpp
 +++ b/tools/server/server-context.cpp
-@@ -5088,18 +5088,23 @@ private:
+@@ -277,6 +277,50 @@ struct server_batch {
+     }
+ };
+ 
++// Compare real committed tokens per wall-clock time with recent single-token
++// rounds. The controller changes only the number of proposals.
++struct spec_utility_controller {
++    double baseline_us = 0;
++    double utility = 1;
++    int64_t started = 0;
++    uint64_t generated = 0;
++    int baseline_samples = 0;
++    int rounds = 0;
++    int depth = 4;
++    int good = 0;
++    int cooldown = 0;
++    bool proposed = false;
++
++    int choose(int max_draft, uint64_t committed) {
++        const int64_t now = ggml_time_us();
++        if (started > 0 && committed > generated) {
++            const double us_per_token = double(now - started) / (committed - generated);
++            if (!proposed) {
++                baseline_us = baseline_samples == 0 ? us_per_token : 0.8*baseline_us + 0.2*us_per_token;
++                ++baseline_samples;
++            } else if (baseline_us > 0) {
++                const double measured = baseline_us / us_per_token;
++                utility = 0.6*utility + 0.4*measured;
++                if (utility < 0.98) {
++                    depth = std::max(1, depth/2);
++                    cooldown = 4;
++                    good = 0;
++                    utility = 1;
++                } else if (utility > 1.10 && ++good >= 3) {
++                    depth = std::min(max_draft, depth+2);
++                    good = 0;
++                }
++            }
++        }
++        started = now;
++        generated = committed;
++        ++rounds;
++        proposed = baseline_samples >= 6 && cooldown == 0 && rounds%32 != 0;
++        if (cooldown > 0) --cooldown;
++        return proposed ? std::min(max_draft,depth) : 0;
++    }
++};
++
+ struct server_slot {
+     int id;
+ 
+@@ -312,6 +356,7 @@ struct server_slot {
+ 
+     // speculative decoding
+     common_speculative * spec;
++    spec_utility_controller spec_utility;
+ 
+     llama_tokens spec_draft;
+ 
+@@ -502,6 +547,7 @@ struct server_slot {
+ 
+         // note: callback_on_reset() must have run before this, see release()
+         stats = {};
++        spec_utility = {};
+         n_accepted_per_pos.clear();
+ 
+         n_predict_max = -1;
+@@ -4177,7 +4223,11 @@ private:
+                 const bool use_ckpt_tgt = ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+                 const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
+ 
+-                const int n_draft_max = slot.get_n_draft_max();
++                int n_draft_max = slot.get_n_draft_max();
++                if (n_draft_max > 0 && slot.spec_draft.empty() && params_base.n_parallel == 1 &&
++                    std::getenv("HYPERDRIVE_ADAPTIVE_DRAFT")) {
++                    n_draft_max = slot.spec_utility.choose(n_draft_max, slot.stats.n_gen);
++                }
+ 
+                 if (n_draft_max > 0) {
+                     GGML_ASSERT(slot.can_speculate());
+@@ -5088,18 +5138,23 @@ private:
          }
  
          bool has_output = false;
 +        bool exact_verification = spec && params_base.n_parallel == 1 && batch.view.size() > 1 &&
-+                batch.view.size() <= 16 && std::getenv("HYPERDRIVE_EXACT_VERIFY");
++                batch.view.size() <= 64 && std::getenv("HYPERDRIVE_EXACT_VERIFY");
          for (int i = off; i < off + batch.view.size(); ++i) {
              has_output |= batch.tokens[i].output;
 +            exact_verification &= !batch.tokens[i].is_prompt;
