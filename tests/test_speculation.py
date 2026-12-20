@@ -83,6 +83,44 @@ class SpeculationTests(unittest.TestCase):
             self.assertTrue(calls[2]["cache_prompt"])
             self.assertTrue(calls[2]["prompt"].startswith("prompt result"))
 
+    def test_existing_greedy_only_profile_is_revalidated_before_retention(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            saved = {"argv": ["ngram"], "profile": {"spec": "ngram"}, "context": 32768}
+            (root / "profiles.json").write_text(json.dumps([saved]))
+            (root / "settings.json").write_text(json.dumps({"context": "auto"}))
+
+            def trial(record, prompts, reference, check, context, check_sampled):
+                kind = record["profile"]["spec"]
+                result = {"status": "done", "context": context, "profile": record["profile"],
+                          "decode_tps": 10.0, "wall_tps": 6.0, "exact_match": True,
+                          "accepted": 0, "log": "trial.log", "quality": {},
+                          "measurements": [{"name": "case", "tokens": [1]}], "sampled_measurements": []}
+                if check_sampled:
+                    result.update(sampled_decode_tps=10.0, sampled_wall_tps=6.0,
+                                  sampled_exact_match=(kind == "none"),
+                                  sampled_measurements=[{"name": "case-sampled-0", "tokens": [2]}])
+                return result
+
+            def unavailable(*args, **kwargs):
+                raise OSError("optional draft unavailable")
+
+            scope = functions("qualify_speculation", "speculation_wins", json=json, STATE=root, ROOT=root,
+                              SPECULATION_STATUS=root / "status.json", SPECULATION_VERSION=4, TARGET_DECODE_TPS=30,
+                              SPECULATION_PROMPTS=[("case", "prompt")], SPECULATION_HELD=[("case", "held")],
+                              DRAFTERS={name: ("repo", "rev", "file", 1, "digest") for name in ("mtp-q4", "dflash2-q4")},
+                              speculation_fingerprint=lambda record: record["profile"]["spec"],
+                              read_json=lambda path, default=None: json.loads(path.read_text()) if path.exists() else default,
+                              atomic_json=lambda path, data: path.write_text(json.dumps(data)),
+                              speculation_profile=lambda record, kind, *args: {**record, "argv": [kind], "profile": {"spec": kind}},
+                              speculation_trial=trial, context_plan=lambda *args: {"context": 1048576}, download=unavailable)
+            scope["qualify_speculation"]()
+            profiles = json.loads((root / "profiles.json").read_text())
+            self.assertEqual(profiles[0]["profile"]["spec"], "none")
+            status = json.loads((root / "status.json").read_text())
+            self.assertTrue(status["full_context_verified"])
+            self.assertTrue(any(t.get("status") == "rejected" for t in status["trials"]))
+
 
 class DFlashMetadataTests(unittest.TestCase):
     def test_missing_feature_tap_preserves_original_tensor_payload(self):

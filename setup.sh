@@ -1864,7 +1864,7 @@ def prepare():
 # SPECULATIVE DECODING QUALIFICATION
 # ============================================================
 
-SPECULATION_VERSION = 3
+SPECULATION_VERSION = 4
 TARGET_DECODE_TPS = 30.0
 SPECULATION_STATUS = STATE / "speculation-qualification.json"
 DRAFTERS = {
@@ -2103,18 +2103,51 @@ def qualify_speculation():
             continue
         candidates.append((variant, measured))
 
-    winner, winner_result = saved, current
-    held_winner = None
+    settings = read_json(STATE / "settings.json")
+    requested = settings.get("context", "auto")
+    ram = settings.get("ram_reserve_mib", "auto")
+    vram = settings.get("vram_reserve_mib", "auto")
+    serving_context = context_plan(saved, requested, ram, vram)["context"]
+
+    # Qualify the existing speculative profile under the same policy as new
+    # candidates. Previously installed greedy-only profiles may fail the
+    # normal-sampling or cached-turn checks even when no new candidate wins.
+    held_reference = measure(plain, SPECULATION_HELD, context_limit=serving_context, check_sampled=True)
+    if held_reference["status"] != "done" or held_reference["context"] != serving_context:
+        raise RuntimeError("Could not establish the full-context non-speculative reference")
+    held_current = held_reference if saved["argv"] == plain["argv"] else measure(
+        saved, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context, check_sampled=True)
+
+    def persist(record, held, checked_quality=None):
+        qualified = dict(record, speculation_decode_tps=held["decode_tps"],
+                         speculation_wall_tps=held["wall_tps"],
+                         speculation_sampled_decode_tps=held["sampled_decode_tps"],
+                         speculation_sampled_wall_tps=held["sampled_wall_tps"],
+                         speculation_qualification=SPECULATION_VERSION, speculation_log=held["log"])
+        if checked_quality is not None:
+            qualified["quality"] = checked_quality
+        updated = [qualified] + [r for r in profiles if r["argv"] != qualified["argv"]]
+        previous = read_json(ROOT / "winner.json", {}) or {}
+        atomic_json(ROOT / "winner.json", {**previous, "winner": qualified, "fallback": saved})
+        atomic_json(STATE / "profiles.json", updated)
+        return qualified
+
+    winner, winner_result, held_winner = saved, current, held_current
+    if (held_current["status"] != "done" or held_current.get("context") != serving_context
+            or not held_current.get("exact_match") or not held_current.get("sampled_exact_match")
+            or held_current.get("sampled_decode_tps", 0) < held_reference["sampled_decode_tps"] * 0.97
+            or held_current.get("sampled_wall_tps", 0) < held_reference["sampled_wall_tps"] * 0.97):
+        status["trials"].append({"profile": saved["profile"], "status": "rejected",
+                                 "error": "Installed profile failed full-context token parity, normal-sampling performance or readiness"})
+        winner, winner_result, held_winner = plain, reference, held_reference
+    winner = persist(winner, held_winner)
+    atomic_json(SPECULATION_STATUS, status)
+
     repeated_current = None
     for candidate, result in sorted(candidates, key=lambda r: r[1].get("decode_tps", 0), reverse=True):
-        if not speculation_wins(result, current):
+        if candidate["argv"] == winner["argv"] or not speculation_wins(result, winner_result):
             continue
-        settings = read_json(STATE / "settings.json")
-        requested = settings.get("context", "auto")
-        ram = settings.get("ram_reserve_mib", "auto")
-        vram = settings.get("vram_reserve_mib", "auto")
         try:
-            serving_context = context_plan(saved, requested, ram, vram)["context"]
             if context_plan(candidate, requested, ram, vram)["context"] < serving_context:
                 status["trials"].append({"profile": candidate["profile"], "status": "rejected", "error": "Serving context would shrink"})
                 continue
@@ -2122,33 +2155,18 @@ def qualify_speculation():
             status["trials"].append({"profile": candidate["profile"], "status": "rejected", "error": str(exc)})
             continue
         if repeated_current is None:
-            repeated_current = measure(saved, SPECULATION_PROMPTS, oracle, check=True)
+            repeated_current = measure(winner, SPECULATION_PROMPTS, oracle, check=True)
         if repeated_current["status"] != "done":
             break
         repeat = measure(candidate, SPECULATION_PROMPTS, oracle, check=True)
         if (candidate["profile"]["spec"] != "none" and not repeat.get("accepted")) or not speculation_wins(repeat, repeated_current) or not preserves(saved.get("quality") or {}, repeat.get("quality") or {}) or \
            not preserves(repeated_current.get("quality") or {}, repeat.get("quality") or {}):
             continue
-        held_reference = measure(plain, SPECULATION_HELD, context_limit=serving_context, check_sampled=True)
-        if held_reference["status"] != "done":
-            continue
-        held_current = measure(saved, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context, check_sampled=True)
         held_candidate = measure(candidate, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context, check_sampled=True)
-        if held_current["status"] != "done" or not speculation_wins(held_candidate, held_current):
+        if not speculation_wins(held_candidate, held_winner):
             continue
-        winner, winner_result = candidate, repeat
-        held_winner = held_candidate
-        winner = dict(winner, quality=repeat["quality"],
-                      speculation_decode_tps=held_candidate["decode_tps"],
-                      speculation_wall_tps=held_candidate["wall_tps"],
-                      speculation_sampled_decode_tps=held_candidate["sampled_decode_tps"],
-                      speculation_sampled_wall_tps=held_candidate["sampled_wall_tps"],
-                      speculation_qualification=SPECULATION_VERSION,
-                      speculation_log=repeat["log"])
-        updated = [winner] + [r for r in profiles if r["argv"] != winner["argv"]]
-        previous = read_json(ROOT / "winner.json", {}) or {}
-        atomic_json(ROOT / "winner.json", {**previous, "winner": winner, "fallback": saved})
-        atomic_json(STATE / "profiles.json", updated)
+        winner_result, held_winner = repeat, held_candidate
+        winner = persist(candidate, held_candidate, repeat.get("quality"))
         break
 
     qualified = held_winner or winner_result
@@ -2197,7 +2215,8 @@ def maybe_qualify_speculation(profiles, settings):
                     process.wait()
     if failure:
         status = read_json(SPECULATION_STATUS, {}) or {}
-        atomic_json(SPECULATION_STATUS, {**status, "phase": "failed", "profile_key": key, "error": failure})
+        selected = read_json(STATE / "profiles.json", profiles)[0]
+        atomic_json(SPECULATION_STATUS, {**status, "phase": "failed", "profile_key": speculation_fingerprint(selected), "error": failure})
         print(f"Speculation qualification deferred: {failure}", flush=True)
 
 
