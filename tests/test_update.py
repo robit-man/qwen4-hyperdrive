@@ -51,7 +51,8 @@ class UpdateTests(unittest.TestCase):
         self.u["idle"] = lambda pid: True
         self.restarts = []
         self.u["request_restart"] = self.restarts.append
-        self.u["wait_release"] = lambda release: True
+        self.real_wait_release = self.u["wait_release"]
+        self.u["wait_release"] = lambda release, **kwargs: True
         self.u["active_runtime_matches"] = lambda release: release == self.previous.name
 
     def run_check(self):
@@ -81,7 +82,7 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(json.loads(settings.read_text())["context"], 131072)
 
     def test_failed_generation_restores_previous_and_skips_same_revision(self):
-        self.u["wait_release"] = lambda release: release == self.previous.name
+        self.u["wait_release"] = lambda release, **kwargs: release == self.previous.name
         self.run_check()
         self.assertEqual(self.u["CURRENT"].resolve(), self.previous)
         self.assertEqual(self.status["failed_revision"], self.revision)
@@ -114,6 +115,21 @@ class UpdateTests(unittest.TestCase):
         with patch.dict(os.environ, self.env):
             exec(compile(UPDATER, "update.py", "exec"), namespace)
         self.assertTrue(namespace["active_runtime_matches"](self.candidate.name))
+
+    def test_activation_recovers_when_previous_runtime_becomes_ready_late(self):
+        observations = iter([False, True])
+        self.u["active_runtime_matches"] = lambda release: next(observations)
+        self.u["generation_ready"] = lambda release: bool(self.restarts)
+        with patch.object(self.u["time"], "sleep"):
+            result = self.real_wait_release(self.revision, previous_release=self.previous.name)
+        self.assertTrue(result)
+        self.assertEqual(self.restarts, [23])
+
+    def test_late_ready_previous_runtime_with_work_defers_activation(self):
+        self.u["idle"] = lambda pid: False
+        result = self.real_wait_release(self.revision, previous_release=self.previous.name)
+        self.assertEqual(result, "busy")
+        self.assertEqual(self.restarts, [])
 
     def test_idle_check_detects_work_between_samples(self):
         values = {"requests_processing": 0, "requests_deferred": 0,

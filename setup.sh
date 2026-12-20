@@ -2757,14 +2757,23 @@ def generation_ready(release):
     return False
 
 
-def wait_release(release):
+def wait_release(release, previous_release=None, requested_pid=None):
     deadline = time.monotonic() + 1200
     while time.monotonic() < deadline:
-        state, _ = service_state()
+        state, pid = service_state()
         if state == "inactive":
             return None  # The operator stopped the service.
-        if state == "active" and generation_ready(release):
-            return True
+        if state == "active":
+            if generation_ready(release):
+                return True
+            # An activation can overlap startup of the previous runtime, when
+            # active.json is temporarily absent. Recover once that specific
+            # supervisor reports its old digest and is confirmed idle.
+            if previous_release and pid != requested_pid and active_runtime_matches(previous_release):
+                if not idle(pid):
+                    return "busy"
+                request_restart(pid)
+                requested_pid = pid
         time.sleep(3)
     return False
 
@@ -2803,9 +2812,14 @@ def finish_update(status):
     activate(candidate)
     verified = None
     if status["restart_required"] and state not in ("inactive", "failed"):
+        requested_pid = None
         if state == "active" and not generation_ready(revision) and active_runtime_matches(status["previous_release"]):
             request_restart(pid)
-        verified = wait_release(revision)
+            requested_pid = pid
+        verified = wait_release(revision, previous_release=status["previous_release"], requested_pid=requested_pid)
+    if verified == "busy":
+        save_status(status, phase="activating", error="Waiting for inference to be idle")
+        return
     if verified is False:
         rollback(status)
         return
