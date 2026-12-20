@@ -27,7 +27,15 @@ The following are measured single-request mean committed decode rates. Short pan
 
 The original service was restored after each maintenance experiment. The independent idle memory bandwidth test measured 35.2 GB/s with four threads. A rough tensor inventory estimates 0.61 GB of active expert weight bytes and 1.64 GB of dense non-lookup weight bytes per token. Reuse across verified tokens is essential to exceed the bandwidth available to one-token decoding. This estimate omits activation and cache traffic and is not an empirical throughput guarantee.
 
-The initial EAGLE-3 head is a separate, 37 MB published proposal model. Its narrower two-layer architecture was adapted to the pinned engine and its weights converted to GGUF for local experiments. A draft-alignment pilot collects features from the frozen full target on independent public code, prose and reasoning material. The proposal head is the only trainable component. The installed original engine, target and serving profile remain qualified. No experimental candidate has met the 30 TPS target.
+The initial EAGLE-3 head is a separate, 37 MB published proposal model. Its narrower two-layer architecture was adapted to the pinned engine and its weights converted to GGUF for local experiments. A draft-alignment pilot collects features from the frozen full target on independent public code, prose and reasoning material. The proposal head is the only trainable component. The installed original engine, target and serving profile remain qualified. The initial workstation teacher had the same tensor inventory but a different tensor payload from Shuttle. Its draft-only pilot does not establish installed-target alignment. The pinned fresh Hugging Face artifact was later verified to match the actual installed tensor payload SHA256 `090d994eb9fa95fd99ed7727b13a77254b32ff60393a3e123913e77fc10239e8`.
+
+### Scoped native verifier
+
+On Shuttle, the original and scoped non-speculative five-prompt panels matched all committed tokens at 10.69 TPS. Scoped exact suffix lookup reached 13.27 TPS, including 23.22 TPS on an independent code-edit prompt with 136/136 proposals accepted. Detached MTP with a draft-only cap of 16,384 tokens and draft depth three reached 13.00 TPS. With 32,768 draft tokens it reached 14.36 TPS. All five cases in each arm matched the original output token IDs.
+
+The teacher-forced raw target verification panel measured 10.31, 16.54, 22.41, 26.51 and 29.45 evaluated tokens/s at batch sizes 1, 2, 4, 8 and 16. All 1,280 batched target rows matched the single-token reference logits exactly across the entire 248,320-token vocabulary. These figures exclude proposal cost and rejected tokens. The raw batch rate is not the committed generation rate.
+
+The first independent SWE-bench task was stopped after repeated environment failures. It generated 12,388 tokens in 1,382.6 seconds of measured decoding (8.96 TPS) with no task patch. The FreeHand npm launcher had allowed uv's isolated Python to shadow the operator's activated project environment. The general PATH propagation repair is available in FreeHand 0.1.23. A fresh independent task remains necessary. No experimental candidate has yet met the 30 TPS target.
 
 ## Reproducible evaluation
 
