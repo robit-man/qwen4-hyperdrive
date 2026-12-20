@@ -2053,7 +2053,7 @@ def qualify_speculation():
     saved = profiles[0]
     key = speculation_fingerprint(saved)
     status = {"version": SPECULATION_VERSION, "profile_key": key, "target_decode_tps": TARGET_DECODE_TPS,
-              "phase": "running", "trials": []}
+              "phase": "running", "profile_first": True, "trials": []}
     atomic_json(SPECULATION_STATUS, status)
     settings = read_json(STATE / "settings.json")
     requested = settings.get("context", "auto")
@@ -2080,6 +2080,50 @@ def qualify_speculation():
     if current["status"] != "done":
         raise RuntimeError("Could not measure the installed profile")
 
+    settings = read_json(STATE / "settings.json")
+    requested = settings.get("context", "auto")
+    ram = settings.get("ram_reserve_mib", "auto")
+    vram = settings.get("vram_reserve_mib", "auto")
+    serving_context = context_plan(saved, requested, ram, vram)["context"]
+
+    # Qualify the existing speculative profile under the same policy as new
+    # candidates. Previously installed greedy-only profiles may fail the
+    # normal-sampling or cached-turn checks even when no new candidate wins.
+    held_reference = measure(plain, SPECULATION_HELD, context_limit=serving_context, check_sampled=True)
+    if held_reference["status"] != "done" or held_reference["context"] != serving_context:
+        raise RuntimeError("Could not establish the full-context non-speculative reference")
+    held_current = held_reference if saved["argv"] == plain["argv"] else measure(
+        saved, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context, check_sampled=True)
+
+    def persist(record, held, checked_quality=None):
+        qualified = dict(record, speculation_decode_tps=held["decode_tps"],
+                         speculation_wall_tps=held["wall_tps"],
+                         speculation_sampled_decode_tps=held["sampled_decode_tps"],
+                         speculation_sampled_wall_tps=held["sampled_wall_tps"],
+                         speculation_qualified_context=held["context"],
+                         speculation_qualification=SPECULATION_VERSION, speculation_log=held["log"])
+        if checked_quality is not None:
+            qualified["quality"] = checked_quality
+        updated = [qualified] + [r for r in profiles if r["argv"] != qualified["argv"]]
+        previous = read_json(ROOT / "winner.json", {}) or {}
+        atomic_json(ROOT / "winner.json", {**previous, "winner": qualified, "fallback": saved})
+        atomic_json(STATE / "profiles.json", updated)
+        return qualified
+
+    winner, winner_result, held_winner = saved, current, held_current
+    if (held_current["status"] != "done" or held_current.get("context") != serving_context
+            or not held_current.get("exact_match") or not held_current.get("sampled_exact_match")
+            or held_current.get("sampled_decode_tps", 0) < held_reference["sampled_decode_tps"] * 0.97
+            or held_current.get("sampled_wall_tps", 0) < held_reference["sampled_wall_tps"] * 0.97):
+        status["trials"].append({"profile": saved["profile"], "status": "rejected",
+                                 "error": "Installed profile failed full-context token parity, normal-sampling performance or readiness"})
+        winner, winner_result, held_winner = plain, reference, held_reference
+    winner = persist(winner, held_winner)
+    status.update(full_context_verified=True, qualified_context=held_winner["context"],
+                  qualified_sampled_decode_tps=held_winner["sampled_decode_tps"],
+                  selected_profile=winner["profile"])
+    atomic_json(SPECULATION_STATUS, status)
+
     candidates = [(plain, reference)]
     # Short model-free drafts reduce the expert-union cost identified in
     # Cascade. The external heads keep all final tokens target-verified.
@@ -2102,46 +2146,6 @@ def qualify_speculation():
         if not measured.get("accepted"):
             continue
         candidates.append((variant, measured))
-
-    settings = read_json(STATE / "settings.json")
-    requested = settings.get("context", "auto")
-    ram = settings.get("ram_reserve_mib", "auto")
-    vram = settings.get("vram_reserve_mib", "auto")
-    serving_context = context_plan(saved, requested, ram, vram)["context"]
-
-    # Qualify the existing speculative profile under the same policy as new
-    # candidates. Previously installed greedy-only profiles may fail the
-    # normal-sampling or cached-turn checks even when no new candidate wins.
-    held_reference = measure(plain, SPECULATION_HELD, context_limit=serving_context, check_sampled=True)
-    if held_reference["status"] != "done" or held_reference["context"] != serving_context:
-        raise RuntimeError("Could not establish the full-context non-speculative reference")
-    held_current = held_reference if saved["argv"] == plain["argv"] else measure(
-        saved, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context, check_sampled=True)
-
-    def persist(record, held, checked_quality=None):
-        qualified = dict(record, speculation_decode_tps=held["decode_tps"],
-                         speculation_wall_tps=held["wall_tps"],
-                         speculation_sampled_decode_tps=held["sampled_decode_tps"],
-                         speculation_sampled_wall_tps=held["sampled_wall_tps"],
-                         speculation_qualification=SPECULATION_VERSION, speculation_log=held["log"])
-        if checked_quality is not None:
-            qualified["quality"] = checked_quality
-        updated = [qualified] + [r for r in profiles if r["argv"] != qualified["argv"]]
-        previous = read_json(ROOT / "winner.json", {}) or {}
-        atomic_json(ROOT / "winner.json", {**previous, "winner": qualified, "fallback": saved})
-        atomic_json(STATE / "profiles.json", updated)
-        return qualified
-
-    winner, winner_result, held_winner = saved, current, held_current
-    if (held_current["status"] != "done" or held_current.get("context") != serving_context
-            or not held_current.get("exact_match") or not held_current.get("sampled_exact_match")
-            or held_current.get("sampled_decode_tps", 0) < held_reference["sampled_decode_tps"] * 0.97
-            or held_current.get("sampled_wall_tps", 0) < held_reference["sampled_wall_tps"] * 0.97):
-        status["trials"].append({"profile": saved["profile"], "status": "rejected",
-                                 "error": "Installed profile failed full-context token parity, normal-sampling performance or readiness"})
-        winner, winner_result, held_winner = plain, reference, held_reference
-    winner = persist(winner, held_winner)
-    atomic_json(SPECULATION_STATUS, status)
 
     repeated_current = None
     for candidate, result in sorted(candidates, key=lambda r: r[1].get("decode_tps", 0), reverse=True):
@@ -2179,6 +2183,19 @@ def qualify_speculation():
     atomic_json(SPECULATION_STATUS, status)
 
 
+def qualified_speculation_context(record, status):
+    if record.get("speculation_qualification") != SPECULATION_VERSION or record.get("speculation_sampled_decode_tps") is None:
+        return None
+    if record.get("speculation_qualified_context"):
+        return record["speculation_qualified_context"]
+    # Earlier receipts persisted the selected profile before the optional
+    # search finished, but kept the full-context evidence in the trial list.
+    return max((trial["context"] for trial in status.get("trials", [])
+                if trial.get("status") == "done" and trial.get("profile") == record["profile"]
+                and trial.get("exact_match") and trial.get("sampled_exact_match") and trial.get("context")),
+               default=None)
+
+
 def maybe_qualify_speculation(profiles, settings):
     record = profiles[0]
     if not settings.get("optimize_speculation", True) or record["profile"]["backend"] != "cpu":
@@ -2188,10 +2205,19 @@ def maybe_qualify_speculation(profiles, settings):
         return
     key = speculation_fingerprint(record)
     status = read_json(SPECULATION_STATUS, {}) or {}
-    if status.get("profile_key") == key and status.get("phase") in ("complete", "failed"):
-        return
+    if status.get("profile_key") == key:
+        if status.get("phase") in ("complete", "partial") and status.get("full_context_verified"):
+            return
+        if status.get("phase") == "failed":
+            verified_context = qualified_speculation_context(record, status)
+            if verified_context:
+                atomic_json(SPECULATION_STATUS, {**status, "phase": "partial", "full_context_verified": True,
+                            "qualified_context": verified_context, "selected_profile": record["profile"]})
+                return
+            if status.get("profile_first"):
+                return
     atomic_json(SPECULATION_STATUS, {"version": SPECULATION_VERSION, "profile_key": key,
-                                     "phase": "running", "target_decode_tps": TARGET_DECODE_TPS})
+                                     "phase": "running", "profile_first": True, "target_decode_tps": TARGET_DECODE_TPS})
     # One bounded qualification per installed profile. The original model
     # and saved profiles survive timeouts or failed experiments. Run the
     # child and its inference workers in a separate process group.
@@ -2216,7 +2242,11 @@ def maybe_qualify_speculation(profiles, settings):
     if failure:
         status = read_json(SPECULATION_STATUS, {}) or {}
         selected = read_json(STATE / "profiles.json", profiles)[0]
-        atomic_json(SPECULATION_STATUS, {**status, "phase": "failed", "profile_key": speculation_fingerprint(selected), "error": failure})
+        verified_context = qualified_speculation_context(selected, status)
+        status.update(phase="partial" if verified_context else "failed", profile_key=speculation_fingerprint(selected), error=failure)
+        if verified_context:
+            status.update(full_context_verified=True, qualified_context=verified_context, selected_profile=selected["profile"])
+        atomic_json(SPECULATION_STATUS, status)
         print(f"Speculation qualification deferred: {failure}", flush=True)
 
 

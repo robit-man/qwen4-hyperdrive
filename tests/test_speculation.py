@@ -121,6 +121,27 @@ class SpeculationTests(unittest.TestCase):
             self.assertTrue(status["full_context_verified"])
             self.assertTrue(any(t.get("status") == "rejected" for t in status["trials"]))
 
+    def test_validated_fallback_survives_optional_search_timeout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "status.json"
+            profile = {"backend": "cpu", "spec": "none"}
+            record = {"profile": profile, "argv": ["server", "-m", "target"],
+                      "speculation_qualification": 4, "speculation_sampled_decode_tps": 10.7}
+            path.write_text(json.dumps({"phase": "failed", "profile_key": "same", "error": "timed out",
+                                       "trials": [{"status": "done", "profile": profile, "context": 1048576,
+                                                   "exact_match": True, "sampled_exact_match": True}]}))
+            scope = functions("maybe_qualify_speculation", "qualified_speculation_context",
+                              SPECULATION_VERSION=4, SPECULATION_STATUS=path,
+                              argument=lambda *args: "target", gguf_context_limit=lambda *args, **kwargs: ("qwen4exp", 1048576),
+                              speculation_fingerprint=lambda record: "same",
+                              read_json=lambda path, default=None: json.loads(path.read_text()),
+                              atomic_json=lambda path, data: path.write_text(json.dumps(data)))
+            scope["maybe_qualify_speculation"]([record], {})
+            status = json.loads(path.read_text())
+            self.assertEqual(status["phase"], "partial")
+            self.assertEqual(status["qualified_context"], 1048576)
+            self.assertEqual(status["error"], "timed out")
+
 
 class DFlashMetadataTests(unittest.TestCase):
     def test_missing_feature_tap_preserves_original_tensor_payload(self):
