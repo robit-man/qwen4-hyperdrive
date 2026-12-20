@@ -10,6 +10,7 @@
 #include <fstream>
 #include <iostream>
 #include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
@@ -37,11 +38,10 @@ int main(int argc, char ** argv) {
     }
 
     auto context_params = llama_context_default_params();
-    context_params.n_ctx = 1024;
+    context_params.n_ctx = 512;
     context_params.n_batch = context_params.n_ubatch = 128;
     context_params.n_threads = std::stoi(argv[4]);
-    context_params.n_threads_batch = context_params.n_threads * 2;
-    context_params.n_rs_seq = 64;
+    context_params.n_threads_batch = context_params.n_threads;
     context_params.type_k = context_params.type_v = GGML_TYPE_Q8_0;
     context_params.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     auto * context = llama_init_from_model(model, context_params);
@@ -52,7 +52,8 @@ int main(int argc, char ** argv) {
     llama_set_embeddings_nextn(context, true, false);
     const int width = llama_model_n_embd_nextn(model);
     auto * vocab = llama_model_get_vocab(model);
-    auto batch = llama_batch_init(64, 0, 1);
+    const int vocabulary = llama_vocab_n_tokens(vocab);
+    auto batch = llama_batch_init(128, 0, 1);
     std::ifstream manifest(argv[2]);
     if (!manifest) {
         return 5;
@@ -75,7 +76,7 @@ int main(int argc, char ** argv) {
         std::ifstream input(trace, std::ios::binary);
         int32_t header[4];
         input.read(reinterpret_cast<char *>(header), sizeof(header));
-        if (!input || header[0] < 1 || header[0] + 1 > 1024 || header[3] != sizeof(trace_row)) {
+        if (!input || header[0] < 1 || header[0] + 1 > 512 || header[3] != sizeof(trace_row)) {
             return 6;
         }
         const int n = header[0];
@@ -103,20 +104,25 @@ int main(int argc, char ** argv) {
             sequence.push_back(label.token);
         }
 
-        llama_set_exact_verification(context, false);
+        const int prompt_count = std::min(first_count, 256);
+        if (prompt_count > n + 1 || !std::equal(initial.begin(), initial.begin() + prompt_count, sequence.begin())) {
+            std::cerr << "Frozen prompt sequence mismatch: " << trace << std::endl;
+            return 12;
+        }
         llama_memory_clear(llama_get_memory(context), true);
         std::vector<ggml_fp16_t> features(size_t(n + 1) * width);
-        for (int start = 0; start <= n; start += 64) {
-            const int count = std::min(64, n + 1 - start);
+        for (int start = 0; start <= n;) {
+            // Match the teacher's original prefill graph and its one-token
+            // continuation. A different prefill graph can change logits.
+            const int count = start < prompt_count ? std::min(128, prompt_count - start) : 1;
             batch.n_tokens = count;
             for (int i = 0; i < count; ++i) {
                 batch.token[i] = sequence[start + i];
                 batch.pos[i] = start + i;
                 batch.n_seq_id[i] = 1;
                 batch.seq_id[i][0] = 0;
-                batch.logits[i] = i == count - 1;
+                batch.logits[i] = true;
             }
-            llama_set_exact_verification(context, count > 1);
             if (llama_decode(context, batch) != 0) {
                 return 9;
             }
@@ -125,8 +131,19 @@ int main(int argc, char ** argv) {
                 if (!hidden) {
                     return 10;
                 }
-                ggml_fp32_to_fp16_row(hidden, features.data() + size_t(start + i) * width, width);
+                const int position = start + i;
+                if (position > 0) {
+                    const float * logits = llama_get_logits_ith(context, i);
+                    if (!logits) return 10;
+                    const int best = std::max_element(logits, logits + vocabulary) - logits;
+                    if (best != labels[position - 1].next) {
+                        std::cerr << trace << " target argmax mismatch at " << position << std::endl;
+                        return 13;
+                    }
+                }
+                ggml_fp32_to_fp16_row(hidden, features.data() + size_t(position) * width, width);
             }
+            start += count;
         }
 
         auto partial = destination;
