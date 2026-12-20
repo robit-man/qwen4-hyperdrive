@@ -1,0 +1,43 @@
+{
+  "checkpoint_step": 5250,
+  "quantized": {
+    "total": 6093,
+    "correct": 1862,
+    "accuracy": 0.30559658624651237,
+    "thresholds": {
+      "0.0": {
+        "proposals": 6093,
+        "correct": 1862,
+        "coverage": 1.0,
+        "precision": 0.30559658624651237
+      },
+      "0.2": {
+        "proposals": 5101,
+        "correct": 1820,
+        "coverage": 0.8371902182832759,
+        "precision": 0.3567927857282886
+      },
+      "0.4": {
+        "proposals": 3587,
+        "correct": 1634,
+        "coverage": 0.5887083538486788,
+        "precision": 0.4555338723166992
+      },
+      "0.6": {
+        "proposals": 2420,
+        "correct": 1374,
+        "coverage": 0.3971770884621697,
+        "precision": 0.5677685950413223
+      },
+      "0.8": {
+        "proposals": 1575,
+        "correct": 1051,
+        "coverage": 0.258493353028065,
+        "precision": 0.6673015873015873
+      }
+    },
+    "chain_cases": 1427,
+    "mean_verified_draft_chain": 0.4744218640504555
+  },
+  "bytes": 4673636
+}

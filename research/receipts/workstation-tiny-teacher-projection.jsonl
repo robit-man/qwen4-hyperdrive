@@ -1,0 +1,6 @@
+{"original_correct": 4062, "total": 6093}
+{"hidden": 128, "target_correct": 1949, "teacher_agreement": 2405, "total": 6093}
+{"hidden": 256, "target_correct": 2702, "teacher_agreement": 3297, "total": 6093}
+{"hidden": 384, "target_correct": 3098, "teacher_agreement": 3787, "total": 6093}
+{"hidden": 512, "target_correct": 3335, "teacher_agreement": 4190, "total": 6093}
+{"hidden": 768, "target_correct": 3653, "teacher_agreement": 4721, "total": 6093}
