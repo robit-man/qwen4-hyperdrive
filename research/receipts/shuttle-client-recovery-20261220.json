@@ -1,0 +1,21 @@
+{
+  "verified_at_utc": "2026-12-20T12:08:00Z",
+  "hyperdrive_revision": "3a71f9de1e16b629009f9f17d67113e09866ff2c",
+  "runtime_sha256": "b05032bf110b0a194c3a509750504cdf75f3c7e00df78e01c329862f97d47d95",
+  "freehand_version": "0.1.24",
+  "freehand_commit": "c114197",
+  "npm_integrity": "sha512-ajn37TO08pxD4EnZ1cV/2W6+GacgMPyxhfyKCJKnk0jyIRxiG+LxSQhQhD6iOcNYDRZn4TCtKDYSYaxLFLXZfg==",
+  "provider_tests_passed": 34,
+  "hyperdrive_tests_passed": 29,
+  "python39_imports": "pass",
+  "clean_npm_install": "pass: installed uv and Python, version and memory adapter status",
+  "automatic_timer_release": "2340f481033f48f2536bc8a5583a0867119a6868",
+  "launcher_selection_repair": "installed prefix takes priority over Node-global client",
+  "activation_method": "same automatic update systemd unit explicitly triggered after idle check",
+  "actual_context": 1048576,
+  "completion_budget": 32768,
+  "health": "ok",
+  "timer": "active",
+  "continuation_first_request": "accepted by server and entered prompt processing, saved original session without new user message",
+  "performance_claim": "none; client protocol and deployment qualification"
+}
