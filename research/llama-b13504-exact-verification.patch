@@ -1126,6 +1126,23 @@ index dc1a349..d920518 100644
          int chunk_size = 16;
          if (nr0 == 1 || nr1 == 1) {
              chunk_size = 64;
+diff --git a/ggml/src/ggml-cpu/ops.cpp b/ggml/src/ggml-cpu/ops.cpp
+index eccb836..60e1674 100644
+--- a/ggml/src/ggml-cpu/ops.cpp
++++ b/ggml/src/ggml-cpu/ops.cpp
+@@ -5449,7 +5449,11 @@ static void ggml_compute_forward_get_rows_q(
+         const int64_t i10 = (i - i12*ne11*ne10 - i11*ne10);
+         const int64_t i01 = *(int32_t *) ((char *) src1->data + i10*nb10 + i11*nb11 + i12*nb12);
+ 
+-        GGML_ASSERT(i01 >= 0 && i01 < ne01);
++        if (i01 < 0 || i01 >= ne01) {
++            GGML_ABORT("get_rows_q invalid row %lld of %lld; source=%s type=%s indices=%s result=%s entry=%lld of %lld",
++                       (long long)i01, (long long)ne01, src0->name, ggml_type_name(src0->type),
++                       src1->name, dst->name, (long long)i, (long long)nr);
++        }
+ 
+         dequantize_row_q(
+                 (const void *) ((char *) src0->data + i01*nb01 + i11*nb02 + i12*nb03),
 diff --git a/ggml/src/ggml-cpu/quants.h b/ggml/src/ggml-cpu/quants.h
 index a3059af..bf08b4d 100644
 --- a/ggml/src/ggml-cpu/quants.h
@@ -1573,7 +1590,7 @@ index cecc04e..c994425 100644
          // Self-attention with concatenated input
          ggml_tensor * Qcur = build_lora_mm(model.layers[il].wq, cur);
 diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
-index f485d91..b25826c 100644
+index f485d91..4f485b0 100644
 --- a/src/models/qwen4exp.cpp
 +++ b/src/models/qwen4exp.cpp
 @@ -6,6 +6,7 @@
@@ -1674,39 +1691,6 @@ index f485d91..b25826c 100644
      cb(cur, "result_output", -1);
      res->t_logits = cur;
  }
-@@ -1072,6 +1120,11 @@ ggml_tensor * llama_model_qwen4exp::graph::build_qsa_sel(
-     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
-     // the older pools come from the rows earlier ubatches wrote
-     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
-+    if (il == int(hparams.n_layer()) && n_outputs == 0 && cparams.embeddings_nextn_masked &&
-+            std::getenv("HYPERDRIVE_MTP_CACHE_ONLY") && std::getenv("HYPERDRIVE_MTP_CACHE_KEYS_ONLY")) {
-+        // Catch-up only needs the persistent raw and pooled key writes.
-+        return nullptr;
-+    }
-     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
-     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
-     cb(pooled, "indexer_k", il);
-@@ -1372,6 +1425,20 @@ ggml_tensor * llama_model_qwen4exp::graph::build_layer_attn(
-     cb(Kcur, "Kcur", il);
-     cb(Vcur, "Vcur", il);
- 
-+    if (inp && il == int(hparams.n_layer()) && n_outputs == 0 && cparams.embeddings_nextn_masked &&
-+            std::getenv("HYPERDRIVE_MTP_CACHE_ONLY") && std::getenv("HYPERDRIVE_MTP_CACHE_KEYS_ONLY")) {
-+        // The subsequent MTP state is supplied by the target. Preserve the
-+        // exact K/V cache writes (including the cache's Hadamard rotation),
-+        // and leave query projection and attention output outside the graph.
-+        if (inp->self_k_rot[il]) Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
-+        if (inp->self_v_rot[il]) Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
-+        ggml_build_forward_expand(gf, Vcur);
-+        ggml_build_forward_expand(gf, Kcur);
-+        ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
-+        ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
-+        return cur;
-+    }
-+
-     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
- 
-     if (inp == nullptr) {
 diff --git a/tools/server/server-context.cpp b/tools/server/server-context.cpp
 index 7907794..2cf0e2e 100644
 --- a/tools/server/server-context.cpp

@@ -1,0 +1,18 @@
+{
+  "case": "psf__requests-6028",
+  "status": "failed",
+  "attempt": 1,
+  "reason": "native quantized get_rows row-index assertion during initial prompt, at 847 processed tokens",
+  "last_metrics": {
+    "case": "6028",
+    "elapsed": 60,
+    "pid": 3791825,
+    "tokens_predicted_total": 0.0,
+    "tokens_predicted_seconds_total": 0.0,
+    "prompt_tokens_total": 0.0
+  },
+  "operator_task_edits": 0,
+  "repository_status": "clean",
+  "server_log_sha256": "b1c24d4732a987fc4a1830b7c38d3ef990f441d686e677e30951a950fc6d9cc0",
+  "events_sha256": "f59f6e28f89cb7b6a1134012648337a6c5c3e41f25f982afee1bf5bbdb21552c"
+}

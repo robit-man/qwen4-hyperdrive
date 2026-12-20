@@ -1,0 +1,21 @@
+{
+  "scope": "Independent generic chat prompt, 2,200 tokens including tool schema, workstation CPU native graph path.",
+  "target_tensor_payload_sha256": "090d994eb9fa95fd99ed7727b13a77254b32ff60393a3e123913e77fc10239e8",
+  "prompt_sha256": "9c71708261d47d0c0418bb19d39ee02d7a5f6360c91d93a97c37658a479ac40f",
+  "keys_only": "quantized get_rows invalid row -67044352 and -67108864 (FP16 negative infinity bit patterns), token_embd.weight, mtp_tok_embd-40",
+  "input_alias": {
+    "pool_mask_first_bytes": 196608,
+    "pool_mask_second_bytes": 327680,
+    "mtp_token_input_offset_from_pool_mask": 202752,
+    "mtp_token_input_bytes": 2048
+  },
+  "original_cache_only": "completed 16 output tokens",
+  "full_draft": "completed 16 output tokens",
+  "repair": "Remove the keys-only cache update graph branch; preserve existing cache-only graph and add source/index diagnostics to quantized get_rows failures.",
+  "logs": {
+    "prefill-crash-keys-only.log": "7f54284efaba99c276d5f17db26530744628bb41945bf61a6ac8c42133755ce4",
+    "prefill-crash-cache-only.log": "5ad9871e7d571968e817f2d5f5db89fa22408d42dd46fb264ea00e0794cffb8a",
+    "prefill-crash-full-draft.log": "d6fbea137f2f126e33ec240de596eb67950ee971f7c507e5db0bc5426758b0bf",
+    "prefill-crash-keys-only-alias.log": "bb15ec7d36cc40127646672f4a536722705cc455ce40365bdd9e2e1eb92de752"
+  }
+}
