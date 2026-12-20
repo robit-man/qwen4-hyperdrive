@@ -1,0 +1,63 @@
+diff --git a/src/_pytest/logging.py b/src/_pytest/logging.py
+index a4f4214..1c5b64b 100644
+--- a/src/_pytest/logging.py
++++ b/src/_pytest/logging.py
+@@ -345,6 +345,10 @@ class LogCaptureHandler(logging_StreamHandler):
+         self.records = []
+         self.stream = StringIO()
+ 
++    def clear(self) -> None:
++        self.records.clear()
++        self.stream = StringIO()
++
+     def handleError(self, record: logging.LogRecord) -> None:
+         if logging.raiseExceptions:
+             # Fail the test if the log message is bad (emit failed).
+@@ -440,7 +444,7 @@ class LogCaptureFixture:
+ 
+     def clear(self) -> None:
+         """Reset the list of log records and the captured log text."""
+-        self.handler.reset()
++        self.handler.clear()
+ 
+     def set_level(self, level: Union[int, str], logger: Optional[str] = None) -> None:
+         """Set the level of a logger for the duration of a test.
+diff --git a/testing/logging/test_fixture.py b/testing/logging/test_fixture.py
+index bcb20de..e9e73d0 100644
+--- a/testing/logging/test_fixture.py
++++ b/testing/logging/test_fixture.py
+@@ -172,6 +172,24 @@ def test_caplog_captures_for_all_stages(caplog, logging_during_setup_and_teardow
+     assert set(caplog._item.stash[caplog_records_key]) == {"setup", "call"}
+ 
+ 
++def test_clear_for_call_stage(caplog, logging_during_setup_and_teardown):
++    logger.info("a_call_log")
++    assert [x.message for x in caplog.get_records("call")] == ["a_call_log"]
++    assert [x.message for x in caplog.get_records("setup")] == ["a_setup_log"]
++    assert set(caplog._item.stash[caplog_records_key]) == {"setup", "call"}
++
++    caplog.clear()
++
++    assert caplog.get_records("call") == []
++    assert [x.message for x in caplog.get_records("setup")] == ["a_setup_log"]
++    assert set(caplog._item.stash[caplog_records_key]) == {"setup", "call"}
++
++    logging.info("a_call_log_after_clear")
++    assert [x.message for x in caplog.get_records("call")] == ["a_call_log_after_clear"]
++    assert [x.message for x in caplog.get_records("setup")] == ["a_setup_log"]
++    assert set(caplog._item.stash[caplog_records_key]) == {"setup", "call"}
++
++
+ def test_ini_controls_global_log_level(pytester: Pytester) -> None:
+     pytester.makepyfile(
+         """
+diff --git a/changelog/10051.bugfix.rst b/changelog/10051.bugfix.rst
+new file mode 100644
+index 0000000..c489f9e
+--- /dev/null
++++ b/changelog/10051.bugfix.rst
+@@ -0,0 +1,4 @@
++Fix bug where :meth:`caplog.clear` did not clear the records returned by :meth:`~_pytest.logging.LogCaptureFixture.get_records`.
++
++Before this change, ``caplog.get_records()`` returned a list which was decoupled from
++``caplog.records``, so calling ``caplog.clear()`` left it frozen.
