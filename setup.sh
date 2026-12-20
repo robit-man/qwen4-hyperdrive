@@ -2480,6 +2480,13 @@ def client_output_budget(context):
     return min(32768, context // 4)
 
 
+def client_executable(name):
+    installed = HOME / ".local/bin" / name
+    if installed.is_file() and os.access(installed, os.X_OK):
+        return str(installed)
+    return shutil.which(name)
+
+
 def client():
     active = client_runtime()
 
@@ -2495,7 +2502,7 @@ def client():
 
     endpoint = f"http://127.0.0.1:{port}/v1"
 
-    opencode = shutil.which("opencode")
+    opencode = client_executable("opencode")
 
     if not opencode:
         raise RuntimeError("OpenCode is not installed")
@@ -2609,7 +2616,7 @@ def freehand_client():
     ctx = active["context"]
     output = client_output_budget(ctx)
     endpoint = f"http://127.0.0.1:{port}/v1"
-    freehand = shutil.which("freehand")
+    freehand = client_executable("freehand")
     if not freehand:
         raise RuntimeError("Freehand is not installed. Rerun setup to repair the npm client.")
 

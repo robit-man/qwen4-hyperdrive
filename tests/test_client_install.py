@@ -86,14 +86,14 @@ esac
         runtime = SETUP.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         tree = ast.parse(runtime)
         functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
-                     and node.name in {"freehand_client", "client_output_budget"}]
+                     and node.name in {"freehand_client", "client_output_budget", "client_executable"}]
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             project = state / "project"
             project.mkdir()
             launched = []
             namespace = {
-                "STATE": state, "sys": sys, "os": os,
+                "STATE": state, "HOME": state, "sys": sys, "os": os,
                 "shutil": type("Lookup", (), {"which": staticmethod(lambda name: "/user/bin/" + name)}),
                 "client_runtime": lambda: {"port": 17382, "context": 16384},
                 "read_json": lambda path, default: default,
@@ -103,6 +103,11 @@ esac
             budget = namespace["client_output_budget"]
             self.assertEqual([budget(ctx) for ctx in (4096, 32768, 65536, 1048576)],
                              [1024, 8192, 16384, 32768])
+            self.assertEqual(namespace["client_executable"]("freehand"), "/user/bin/freehand")
+            installed = state / ".local/bin/freehand"
+            installed.parent.mkdir(parents=True)
+            installed.write_text("#!/bin/sh\n")
+            installed.chmod(0o755)
             cwd = Path.cwd()
             try:
                 with patch.object(sys, "argv", ["hyperdrive.py", "freehand", str(project), "-p", "hello"]), \
@@ -116,9 +121,9 @@ esac
             self.assertEqual(config["context_window"], 16384)
             self.assertEqual(config["max_output_tokens"], 4096)
             self.assertEqual(config["model_options"]["qwen4"]["context_window"], 16384)
-            self.assertEqual(launched[0][0], "/user/bin/freehand")
+            self.assertEqual(launched[0][0], str(installed))
             self.assertEqual(launched[0][1], [
-                "/user/bin/freehand", "--provider", "openai-chat", "--api-base",
+                str(installed), "--provider", "openai-chat", "--api-base",
                 "http://127.0.0.1:17382/v1", "--model", "qwen4", "-p", "hello",
             ])
             self.assertEqual(launched[0][2]["FREEHAND_HOME"], str(config_dir))
