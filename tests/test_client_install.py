@@ -85,8 +85,8 @@ esac
     def test_freehand_launcher_uses_ready_endpoint_and_context(self):
         runtime = SETUP.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
         tree = ast.parse(runtime)
-        function = next(node for node in tree.body
-                        if isinstance(node, ast.FunctionDef) and node.name == "freehand_client")
+        functions = [node for node in tree.body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"freehand_client", "client_output_budget"}]
         with tempfile.TemporaryDirectory() as directory:
             state = Path(directory)
             project = state / "project"
@@ -99,7 +99,10 @@ esac
                 "read_json": lambda path, default: default,
                 "atomic_json": lambda path, data: path.write_text(json.dumps(data)),
             }
-            exec(compile(ast.Module(body=[function], type_ignores=[]), "hyperdrive.py", "exec"), namespace)
+            exec(compile(ast.Module(body=functions, type_ignores=[]), "hyperdrive.py", "exec"), namespace)
+            budget = namespace["client_output_budget"]
+            self.assertEqual([budget(ctx) for ctx in (4096, 32768, 65536, 1048576)],
+                             [1024, 8192, 16384, 32768])
             cwd = Path.cwd()
             try:
                 with patch.object(sys, "argv", ["hyperdrive.py", "freehand", str(project), "-p", "hello"]), \

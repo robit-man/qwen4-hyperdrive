@@ -2476,12 +2476,16 @@ def client_runtime():
     return wait_ready()
 
 
+def client_output_budget(context):
+    return min(32768, context // 4)
+
+
 def client():
     active = client_runtime()
 
     port = active["port"]
     ctx = active["context"]
-    output = min(8192, ctx // 4)
+    output = client_output_budget(ctx)
 
     project = (
         sys.argv[2]
@@ -2603,6 +2607,7 @@ def freehand_client():
     active = client_runtime()
     port = active["port"]
     ctx = active["context"]
+    output = client_output_budget(ctx)
     endpoint = f"http://127.0.0.1:{port}/v1"
     freehand = shutil.which("freehand")
     if not freehand:
@@ -2617,12 +2622,12 @@ def freehand_client():
         raise RuntimeError(f"Invalid Freehand configuration: {config_file}")
     config.update({
         "provider": "openai-chat", "api_base": endpoint, "model": "qwen4",
-        "auth": "none", "context_window": ctx, "max_output_tokens": min(8192, ctx // 4)
+        "auth": "none", "context_window": ctx, "max_output_tokens": output
     })
     options = config.setdefault("model_options", {})
     if not isinstance(options, dict) or not isinstance(options.setdefault("qwen4", {}), dict):
         raise RuntimeError(f"Invalid Freehand model options: {config_file}")
-    options["qwen4"].update(context_window=ctx, max_output_tokens=min(8192, ctx // 4))
+    options["qwen4"].update(context_window=ctx, max_output_tokens=output)
     atomic_json(config_file, config)
 
     args = sys.argv[2:]
