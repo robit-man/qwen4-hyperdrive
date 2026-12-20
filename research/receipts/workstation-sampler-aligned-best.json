@@ -1,0 +1,42 @@
+{
+  "step": 600,
+  "validation": {
+    "count": 6093,
+    "argmax_accuracy": 0.7126210405383226,
+    "greedy_sample_acceptance": 0.6202344802062577,
+    "coupled_sample_acceptance": 0.6119513105489185,
+    "target_vocab_mass": 0.9417798474135118,
+    "coupled_confidence": {
+      "0.0": {
+        "coverage": 0.9999999912348988,
+        "unconditional_agreement": 0.6119513105489185,
+        "precision": 0.6119513159127338
+      },
+      "0.1": {
+        "coverage": 0.8892586208927638,
+        "unconditional_agreement": 0.6020797993697381,
+        "precision": 0.6770581529648655
+      },
+      "0.2": {
+        "coverage": 0.8104552571534446,
+        "unconditional_agreement": 0.5874312817316698,
+        "precision": 0.7248164245302079
+      },
+      "0.4": {
+        "coverage": 0.6913911289482424,
+        "unconditional_agreement": 0.5486963780157558,
+        "precision": 0.7936121177175695
+      },
+      "0.6": {
+        "coverage": 0.5953833478122789,
+        "unconditional_agreement": 0.5010282371542283,
+        "precision": 0.8415220865602707
+      },
+      "0.8": {
+        "coverage": 0.49422431982113346,
+        "unconditional_agreement": 0.43735928819544617,
+        "precision": 0.8849408470099822
+      }
+    }
+  }
+}
