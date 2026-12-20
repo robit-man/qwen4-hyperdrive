@@ -1,0 +1,192 @@
+diff --git a/src/models/qwen4exp.cpp b/src/models/qwen4exp.cpp
+--- a/src/models/qwen4exp.cpp
++++ b/src/models/qwen4exp.cpp
+@@ -908,9 +908,14 @@
+         bool res = true;
+ 
+         res &= k_idxs->ne[0]     == params.ubatch.n_tokens;
+-        res &= pool_cells->ne[0] == mctx->get_n_kpool();
+-        res &= pool_mask->ne[1]  == params.ubatch.n_tokens;
+-        res &= tail_idxs->ne[1]  == params.ubatch.n_tokens;
++        res &= n_pool == mctx->get_n_kpool();
++        const bool want_updates_only = params.n_outputs == 0 && params.cparams.embeddings_nextn_masked &&
++                std::getenv("HYPERDRIVE_MTP_CACHE_ONLY") && std::getenv("HYPERDRIVE_MTP_CACHE_KEYS_ONLY");
++        res &= updates_only == want_updates_only;
++        if (!updates_only) {
++            res &= pool_mask->ne[1] == params.ubatch.n_tokens;
++            res &= tail_idxs->ne[1] == params.ubatch.n_tokens;
++        }
+         // the scatter mask shape follows n_kv
+         res &= n_kv              == idx->get_n_kv();
+         res &= n_new             == mctx->get_n_kpool_new();
+@@ -951,6 +956,8 @@
+ 
+     const llama_memory_hybrid_idx_context * mctx;
+     const uint32_t kpool;
++    bool updates_only = false;
++    uint32_t n_pool = 0;
+     uint32_t n_new = 0; // padded to a stable bound, never below 1
+     uint32_t n_sel = 0;
+     uint32_t n_kv  = 0;
+@@ -966,21 +973,20 @@
+ 
+     auto inp = std::make_unique<llm_graph_input_kpool>(mctx_hyb, kpool);
+ 
+-    inp->k_idxs     = mctx_idx->build_input_k_idxs(ctx0, ubatch);
+-    inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
+-    inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
+-    inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
+-    inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
+-    ggml_set_input(inp->pool_cells);
+-    ggml_set_input(inp->pool_idxs);
+-    ggml_set_input(inp->pool_mask);
+-    ggml_set_input(inp->tail_idxs);
+-
+-    // set_input fills them all, so keep them allocated even when no op reads them
+-    ggml_build_forward_expand(gf, inp->pool_cells);
+-    ggml_build_forward_expand(gf, inp->pool_idxs);
+-    ggml_build_forward_expand(gf, inp->pool_mask);
+-    ggml_build_forward_expand(gf, inp->tail_idxs);
++    inp->k_idxs = mctx_idx->build_input_k_idxs(ctx0, ubatch);
++    inp->n_pool = n_pool;
++    inp->updates_only = n_outputs == 0 && cparams.embeddings_nextn_masked &&
++            std::getenv("HYPERDRIVE_MTP_CACHE_ONLY") && std::getenv("HYPERDRIVE_MTP_CACHE_KEYS_ONLY");
++    if (!inp->updates_only) {
++        inp->pool_cells = ggml_new_tensor_1d(ctx0, GGML_TYPE_I32, n_pool);
++        inp->pool_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool, n_pool);
++        inp->pool_mask  = ggml_new_tensor_2d(ctx0, GGML_TYPE_F16, n_pool, n_tokens);
++        inp->tail_idxs  = ggml_new_tensor_2d(ctx0, GGML_TYPE_I32, kpool - 1, n_tokens);
++        for (ggml_tensor * input : { inp->pool_cells, inp->pool_idxs, inp->pool_mask, inp->tail_idxs }) {
++            ggml_set_input(input);
++            ggml_build_forward_expand(gf, input);
++        }
++    }
+ 
+     inp->n_kv  = mctx_idx->get_n_kv();
+     inp->n_new = mctx_hyb->get_n_kpool_new();
+@@ -1083,7 +1089,7 @@
+ 
+     const int64_t idx_dim = hparams.indexer_head_size;
+     const int64_t kpool   = inp_kpool->kpool;
+-    const int64_t n_pool  = inp_kpool->pool_cells->ne[0];
++    const int64_t n_pool  = inp_kpool->n_pool;
+     const int64_t n_new   = inp_kpool->n_new;
+ 
+     GGML_ASSERT(hparams.dsv4_compress_ratios[il] == kpool);
+@@ -1120,6 +1126,9 @@
+     // scatter the fresh pooled keys into their rep rows, then gather all n_pool of them by cell:
+     // the older pools come from the rows earlier ubatches wrote
+     ggml_build_forward_expand(gf, kpool_cache.scatter_pooled(pooled_new, inp_kpool->new_pool_rep));
++    if (inp_kpool->updates_only) {
++        return nullptr;
++    }
+     ggml_tensor * pooled = kpool_cache.gather_pooled(inp_kpool->pool_cells);
+     pooled = ggml_reshape_3d(ctx0, pooled, idx_dim, 1, n_pool);
+     cb(pooled, "indexer_k", il);
+@@ -1420,6 +1429,20 @@
+     cb(Kcur, "Kcur", il);
+     cb(Vcur, "Vcur", il);
+ 
++    if (inp && il == int(hparams.n_layer()) && n_outputs == 0 && cparams.embeddings_nextn_masked &&
++            std::getenv("HYPERDRIVE_MTP_CACHE_ONLY") && std::getenv("HYPERDRIVE_MTP_CACHE_KEYS_ONLY")) {
++        // The subsequent MTP state is supplied by the target. Preserve the
++        // exact K/V cache writes (including the cache's Hadamard rotation),
++        // and leave query projection and attention output outside the graph.
++        if (inp->self_k_rot[il]) Kcur = llama_mul_mat_hadamard(ctx0, Kcur, inp->self_k_rot[il]);
++        if (inp->self_v_rot[il]) Vcur = llama_mul_mat_hadamard(ctx0, Vcur, inp->self_v_rot[il]);
++        ggml_build_forward_expand(gf, Vcur);
++        ggml_build_forward_expand(gf, Kcur);
++        ggml_build_forward_expand(gf, inp->mctx->cpy_k(ctx0, Kcur, inp->get_k_idxs(), il));
++        ggml_build_forward_expand(gf, inp->mctx->cpy_v(ctx0, Vcur, inp->get_v_idxs(), il));
++        return cur;
++    }
++
+     const float kq_scale = hparams.f_attention_scale == 0.0f ? 1.0f / sqrtf(float(n_embd_head)) : hparams.f_attention_scale;
+ 
+     if (inp == nullptr) {
+diff --git a/src/llama-memory-hybrid-idx.cpp b/src/llama-memory-hybrid-idx.cpp
+--- a/src/llama-memory-hybrid-idx.cpp
++++ b/src/llama-memory-hybrid-idx.cpp
+@@ -825,10 +825,17 @@
+         ggml_tensor * sel_mask, ggml_tensor * new_pool_idxs, ggml_tensor * new_pool_rep,
+         const llama_ubatch * ubatch, ggml_tensor * new_pool_pos) const {
+     GGML_ASSERT(mem != nullptr && mem->get_mem_idx() != nullptr);
+-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
+-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
+-    GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
+-    GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
++    // The K/V-only catch-up graph has no consumers for the pooled-read
++    // inputs. Do not allocate or populate graph inputs without consumers.
++    const bool updates_only = pool_cells == nullptr;
++    if (updates_only) {
++        GGML_ASSERT(pool_idxs == nullptr && pool_mask == nullptr && tail_idxs == nullptr && sel_mask == nullptr);
++    } else {
++        GGML_ASSERT(ggml_backend_buffer_is_host(pool_cells->buffer));
++        GGML_ASSERT(ggml_backend_buffer_is_host(pool_idxs->buffer));
++        GGML_ASSERT(ggml_backend_buffer_is_host(pool_mask->buffer));
++        GGML_ASSERT(ggml_backend_buffer_is_host(tail_idxs->buffer));
++    }
+ 
+     const uint32_t kpool = mem->get_kpool();
+     const uint32_t n_kv  = get_idx()->get_n_kv();
+@@ -837,7 +844,7 @@
+     const auto & lay = mem->kpool_layout_get();
+ 
+     const uint32_t n_tokens = ubatch->n_tokens;
+-    const uint32_t n_pool   = (uint32_t) pool_cells->ne[0];
++    const uint32_t n_pool   = updates_only ? kpool_pad(st.n_pool_ub) : (uint32_t) pool_cells->ne[0];
+     const uint32_t n_new    = st.n_new;
+     // the graph always pools at least one entry, padded to a stable bound, see kpool_build_state
+     const uint32_t n_new_g  = st.n_new_g;
+@@ -846,9 +853,11 @@
+ 
+     GGML_ASSERT(n_pool == kpool_pad(st.n_pool_ub));
+     GGML_ASSERT(st.is_new.size() == st.n_pool_real);
+-    GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
+-    GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
+-    GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
++    if (!updates_only) {
++        GGML_ASSERT(pool_mask->ne[0] == (int64_t) n_pool && pool_mask->ne[1] == (int64_t) n_tokens);
++        GGML_ASSERT(tail_idxs->ne[0] == (int64_t) kpool - 1 && tail_idxs->ne[1] == (int64_t) n_tokens);
++        GGML_ASSERT(pool_idxs->ne[0] == (int64_t) kpool && pool_idxs->ne[1] == (int64_t) n_pool);
++    }
+     GGML_ASSERT(ggml_backend_buffer_is_host(new_pool_idxs->buffer));
+     GGML_ASSERT(ggml_nelements(new_pool_idxs) == (int64_t) kpool*n_new_g);
+     // the graph always scatters the fresh pooled keys back into the cache, see build_qsa_sel
+@@ -919,8 +928,8 @@
+     std::vector<llama_pos> pool_end;
+     pool_end.reserve(n_pool);
+ 
+-    int32_t * pcell = (int32_t *) pool_cells->data;
+-    int32_t * pidx  = (int32_t *) pool_idxs->data;
++    int32_t * pcell = updates_only ? nullptr : (int32_t *) pool_cells->data;
++    int32_t * pidx  = updates_only ? nullptr : (int32_t *) pool_idxs->data;
+     int32_t * nidx  = (int32_t *) new_pool_idxs->data;
+     int64_t * nrep  = (int64_t *) new_pool_rep->data;
+     int32_t * npos  = new_pool_pos != nullptr ? (int32_t *) new_pool_pos->data : nullptr;
+@@ -973,9 +982,11 @@
+             const uint32_t ip = (uint32_t) pool_end.size();
+             GGML_ASSERT(ip + 1 < n_pool);
+ 
+-            pcell[ip] = (int32_t) gcell(sq, rep);
+-            for (uint32_t k = 0; k < kpool; ++k) {
+-                pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
++            if (!updates_only) {
++                pcell[ip] = (int32_t) gcell(sq, rep);
++                for (uint32_t k = 0; k < kpool; ++k) {
++                    pidx[(size_t) ip*kpool + k] = (int32_t) sq.cells[j + k].second;
++                }
+             }
+ 
+             pool_end.push_back(sq.cells[j + kpool - 1].first);
+@@ -998,6 +1009,10 @@
+             }
+             nrep[i] = pad_cell;
+         }
++    }
++
++    if (updates_only) {
++        return;
+     }
+ 
+     const uint32_t n_pool_real = (uint32_t) pool_end.size();

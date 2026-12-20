@@ -36,6 +36,12 @@ For a cross-layout oracle, compile `verify_target.cpp` with `-DHYPERDRIVE_LOGIT_
 
 The separate `llama-b13504-tiny-proposal.patch` applies after the exact-verification patch. It exposes the compact head through `HYPERDRIVE_TINY_PROPOSAL=FILE` in the detached MTP experiment, uses ordinary exact sample-and-match verification, and bypasses detached MTP catch-up. Use the original full target, an existing detached MTP file to supply the context interface, and the Q8_0 proposal. A three-token maximum and minimum proposal confidence of 0.8 were used in the workstation screen. The lower committed throughput relative to the fixed hybrid ended this candidate's qualification.
 
+## CPU cache allocation and MTP input ownership
+
+Apply `llama-b13504-mtp-updates-only.patch` after the exact-verification patch to evaluate an explicit `HYPERDRIVE_MTP_CACHE_KEYS_ONLY=1` mode together with `HYPERDRIVE_MTP_CACHE_ONLY=1`. The update-only graph creates and writes only the indexer inputs consumed by raw-key and pooled-key cache updates. The earlier unconditional pooled mask write was the cause of the input-buffer overlap. Reproduce with a generic long-prompt and additional cache-follow-up and longer-prefix requests before enabling this research variant.
+
+`llama-b13504-lazy-cpu-kv.patch` exposes `HYPERDRIVE_LAZY_CPU_KV_ZERO=1` on Linux. It discards page-aligned portions of large privately owned CPU buffers being cleared to zero, retaining the full allocation and zero semantics. Run `verify_lazy_cpu_zero.cpp` against the original and patched GGML base libraries. The full-context capacity planner must continue to account for the original peak physical cache requirement as the context fills. Compare startup and final anonymous/file PSS, exact seeded generation, and request wall times on the native device. Both patches are independent research candidates and require the full native qualification gates before deployment.
+
 ## Acceptance
 
 The initial workstation tests passed 6,144 independent bitwise dot comparisons. On the same local CPU build, all 1,280 batched argmax comparisons with the full Qwen4 target passed after the arithmetic changes. Native tests with up to 16 positions matched all target logits after scoping the arithmetic. The later 64-position verifier also requires the BLAS dispatch repair. The complete candidate still requires exact committed generation, the full serving context and independent long-horizon FreeHand completion before promotion. See [CPU research measurements](../docs/cpu-research.md).

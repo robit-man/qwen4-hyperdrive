@@ -1,0 +1,46 @@
+diff --git a/ggml/src/ggml-backend.cpp b/ggml/src/ggml-backend.cpp
+--- a/ggml/src/ggml-backend.cpp
++++ b/ggml/src/ggml-backend.cpp
+@@ -23,6 +23,11 @@
+ #include <unordered_map>
+ #include <unordered_set>
+ #include <vector>
++
++#if defined(__linux__)
++#include <sys/mman.h>
++#include <unistd.h>
++#endif
+ 
+ #ifdef __APPLE__
+ #include <sys/types.h>
+@@ -3125,6 +3130,30 @@
+ 
+ static void ggml_backend_cpu_buffer_clear(ggml_backend_buffer_t buffer, uint8_t value) {
+     GGML_ASSERT(buffer);
++#if defined(__linux__)
++    // A zeroed privately owned anonymous CPU buffer can keep its virtual
++    // capacity while untouched pages stay uncommitted. Never discard pages
++    // from external buffers, model mappings or nonzero clears.
++    if (value == 0 && buffer->size >= 64u * 1024u * 1024u &&
++            buffer->iface.free_buffer == ggml_backend_cpu_buffer_free_buffer &&
++            ggml_backend_buffer_get_usage(buffer) == GGML_BACKEND_BUFFER_USAGE_ANY &&
++            getenv("HYPERDRIVE_LAZY_CPU_KV_ZERO")) {
++        const long page_size = sysconf(_SC_PAGESIZE);
++        const uintptr_t begin = reinterpret_cast<uintptr_t>(buffer->context);
++        if (page_size > 0 && buffer->size <= UINTPTR_MAX - begin) {
++            const uintptr_t page = uintptr_t(page_size);
++            const uintptr_t end = begin + buffer->size;
++            const uintptr_t aligned_begin = begin + (page - begin % page) % page;
++            const uintptr_t aligned_end = end - end % page;
++            if (aligned_end > aligned_begin && madvise(reinterpret_cast<void *>(aligned_begin),
++                    aligned_end - aligned_begin, MADV_DONTNEED) == 0) {
++                memset(reinterpret_cast<void *>(begin), 0, aligned_begin - begin);
++                memset(reinterpret_cast<void *>(aligned_end), 0, end - aligned_end);
++                return;
++            }
++        }
++    }
++#endif
+     memset(buffer->context, value, buffer->size);
+ }
+ 
