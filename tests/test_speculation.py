@@ -1,4 +1,10 @@
 """Check that proposal tuning leaves the target and serving context intact."""
+import hashlib
+import json
+from pathlib import Path
+import shutil
+import struct
+import tempfile
 import unittest
 from test_context_plan import functions
 
@@ -34,3 +40,32 @@ class SpeculationTests(unittest.TestCase):
                        dict(decode_tps=10.1), dict(wall_tps=4.0), dict(status="failed")):
             with self.subTest(change=change):
                 self.assertFalse(wins(dict(improved, **change), baseline))
+
+
+class DFlashMetadataTests(unittest.TestCase):
+    def test_missing_feature_tap_preserves_original_tensor_payload(self):
+        def string(value):
+            encoded = value.encode()
+            return struct.pack("<Q", len(encoded)) + encoded
+
+        entries = (string("general.architecture") + struct.pack("<I", 8) + string("dflash")
+                   + string("dflash.context_length") + struct.pack("<II", 4, 1048576)
+                   + string("general.alignment") + struct.pack("<II", 4, 32))
+        tensor = string("output.weight") + struct.pack("<I Q I Q", 1, 16, 0, 0)
+        header = struct.pack("<4sIQQ", b"GGUF", 3, 1, 3) + entries + tensor
+        payload = bytes(range(64))
+        content = header + bytes(-len(header) % 32) + payload
+        scope = functions("gguf_context_limit", "prepare_qwen4_dflash", "read_json",
+                          "atomic_json", "sha256_file", json=json, shutil=shutil, hashlib=hashlib)
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / "draft.gguf"
+            source.write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            corrected = Path(scope["prepare_qwen4_dflash"](source, digest))
+            layout = scope["gguf_context_limit"](corrected, layout=True)
+            self.assertEqual(layout["feature_tap"], "attn_input")
+            self.assertEqual(layout["metadata_count"], 4)
+            self.assertEqual(corrected.read_bytes()[layout["data_offset"]:], payload)
+            self.assertEqual(source.read_bytes(), content)
+            self.assertEqual(scope["prepare_qwen4_dflash"](source, digest), str(corrected))
+            self.assertEqual(scope["prepare_qwen4_dflash"](corrected, digest), str(corrected))

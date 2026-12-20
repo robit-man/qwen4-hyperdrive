@@ -791,7 +791,7 @@ def change_arg(args, flag, value):
 
 # Read the model's context ceiling directly from GGUF metadata. Tensor data
 # and tokenizer arrays are skipped, so this does not load model weights.
-def gguf_context_limit(model, return_arch=False):
+def gguf_context_limit(model, return_arch=False, layout=False):
     widths = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4,
               7: 1, 10: 8, 11: 8, 12: 8}
     with open(model, "rb") as handle:
@@ -821,14 +821,20 @@ def gguf_context_limit(model, return_arch=False):
 
         if read(4) != b"GGUF" or number("I") not in (2, 3):
             raise ValueError("Unsupported GGUF metadata format")
-        number("Q")   # tensor count
+        tensor_count = number("Q")
         count = number("Q")
         architecture = None
         contexts = {}
+        alignment = 32
+        feature_tap = None
         for _ in range(count):
             key, kind = string(True), number("I")
             if key == "general.architecture" and kind == 8:
                 architecture = string(True)
+            elif layout and key == "general.alignment" and kind == 4:
+                alignment = number("I")
+            elif layout and key == "dflash.target_feature_tap" and kind == 8:
+                feature_tap = string(True)
             elif key.endswith(".context_length") and kind in (4, 5, 10, 11):
                 contexts[key] = number({4: "I", 5: "i", 10: "Q", 11: "q"}[kind])
             elif kind == 8:
@@ -846,8 +852,25 @@ def gguf_context_limit(model, return_arch=False):
                 skip(widths[kind])
             else:
                 raise ValueError("Unknown GGUF metadata type")
-            if architecture and contexts.get(architecture + ".context_length"):
+            if not layout and architecture and contexts.get(architecture + ".context_length"):
                 return (architecture, contexts[architecture + ".context_length"]) if return_arch else contexts[architecture + ".context_length"]
+        if layout:
+            if alignment <= 0 or alignment > 65536 or alignment & (alignment - 1):
+                raise ValueError("Invalid GGUF tensor alignment")
+            metadata_end = handle.tell()
+            for _ in range(tensor_count):
+                string()
+                dimensions = number("I")
+                if not 1 <= dimensions <= 4:
+                    raise ValueError("Invalid GGUF tensor rank")
+                skip(dimensions * 8 + 4 + 8)
+            descriptor_end = handle.tell()
+            data_offset = (descriptor_end + alignment - 1) // alignment * alignment
+            if data_offset > size:
+                raise ValueError("Invalid GGUF data offset")
+            return {"architecture": architecture, "metadata_count": count, "metadata_end": metadata_end,
+                    "descriptor_end": descriptor_end, "alignment": alignment, "data_offset": data_offset,
+                    "feature_tap": feature_tap}
     raise ValueError("Model does not declare a native context length")
 
 
@@ -1822,7 +1845,7 @@ def prepare():
 # SPECULATIVE DECODING QUALIFICATION
 # ============================================================
 
-SPECULATION_VERSION = 1
+SPECULATION_VERSION = 2
 TARGET_DECODE_TPS = 30.0
 SPECULATION_STATUS = STATE / "speculation-qualification.json"
 DRAFTERS = {
@@ -1843,6 +1866,45 @@ SPECULATION_HELD = (
     ("editing", "Refactor this function to process input incrementally, preserve record order and surface malformed input. Explain the tradeoffs.\n```python\ndef read_rows(path):\n    with open(path) as f:\n        return [line.strip().split(',') for line in f]\n```\n"),
     ("planning", "Explain how to investigate a service that intermittently times out after a deployment. Provide an ordered diagnostic plan and describe what evidence would rule each cause in or out.\n"),
 )
+
+
+def prepare_qwen4_dflash(source, pinned_digest):
+    """Repair the missing feature tap in a pinned RadixArk-family draft conversion."""
+    source = Path(source)
+    layout = gguf_context_limit(source, layout=True)
+    if layout["architecture"] != "dflash":
+        raise ValueError("Expected a DFlash draft GGUF")
+    if layout["feature_tap"] is not None:
+        return str(source)
+    destination = source.with_name(source.stem + "-attn.gguf")
+    receipt = destination.with_suffix(".json")
+    existing = read_json(receipt, {}) or {}
+    if destination.is_file() and existing.get("source_sha256") == pinned_digest and \
+            existing.get("sha256") == sha256_file(destination):
+        return str(destination)
+    # The draft was trained using the target's mixed attention input, as
+    # documented by llama.cpp PR 33695. Preserve every tensor offset relative
+    # to its data section and copy all original tensor bytes verbatim.
+    key = b"dflash.target_feature_tap"
+    value = b"attn_input"
+    entry = struct.pack("<Q", len(key)) + key + struct.pack("<IQ", 8, len(value)) + value
+    temporary = destination.with_suffix(".part")
+    with source.open("rb") as original, temporary.open("wb") as output:
+        header = original.read(24)
+        output.write(header[:16] + struct.pack("<Q", layout["metadata_count"] + 1))
+        output.write(original.read(layout["metadata_end"] - 24))
+        output.write(entry)
+        output.write(original.read(layout["descriptor_end"] - layout["metadata_end"]))
+        padding = -output.tell() % layout["alignment"]
+        output.write(bytes(padding))
+        original.seek(layout["data_offset"])
+        shutil.copyfileobj(original, output, 8 * MIB)
+    if gguf_context_limit(temporary, layout=True)["feature_tap"] != "attn_input":
+        raise RuntimeError("Could not verify DFlash draft metadata")
+    temporary.replace(destination)
+    atomic_json(receipt, {"source_sha256": pinned_digest, "sha256": sha256_file(destination),
+                          "feature_tap": "attn_input"})
+    return str(destination)
 
 
 def speculation_profile(record, kind, tokens=0, draft=None):
@@ -1976,6 +2038,8 @@ def qualify_speculation():
         try:
             draft = download(repo, filename, size / 1e9, revision=revision,
                              pinned_size=size, pinned_sha256=digest)
+            if name.startswith("dflash2"):
+                draft = prepare_qwen4_dflash(draft, digest)
             variants.extend(speculation_profile(saved, name, n, draft) for n in lengths)
         except Exception as exc:
             status["trials"].append({"profile": name, "status": "unavailable", "error": str(exc)})
