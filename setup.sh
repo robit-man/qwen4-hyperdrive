@@ -1864,7 +1864,7 @@ def prepare():
 # SPECULATIVE DECODING QUALIFICATION
 # ============================================================
 
-SPECULATION_VERSION = 2
+SPECULATION_VERSION = 3
 TARGET_DECODE_TPS = 30.0
 SPECULATION_STATUS = STATE / "speculation-qualification.json"
 DRAFTERS = {
@@ -1966,12 +1966,12 @@ def speculation_fingerprint(record):
     return hashlib.sha256(json.dumps([SPECULATION_VERSION, record["argv"], identity]).encode()).hexdigest()
 
 
-def speculation_trial(record, prompts, reference=None, check=False, context_limit=32768):
+def speculation_trial(record, prompts, reference=None, check=False, context_limit=32768, check_sampled=False):
     process = None
     port = free_port()
     log_path = LOGS / f"speculation-{time.time_ns()}.log"
     receipt = {"profile": record["profile"], "argv": record["argv"], "log": str(log_path),
-               "measurements": [], "status": "failed"}
+               "measurements": [], "sampled_measurements": [], "status": "failed"}
     try:
         settings = read_json(STATE / "settings.json", {}) or {}
         plan = context_plan(record, context_limit, settings.get("ram_reserve_mib", RAM_RESERVE),
@@ -1999,21 +1999,53 @@ def speculation_trial(record, prompts, reference=None, check=False, context_limi
                            exact_match=all(m["exact_match"] for m in measurements),
                            accepted=sum(m.get("draft_n_accepted", 0) for m in measurements),
                            quality=quality(port) if check else None)
+            if check_sampled:
+                # Use the server's normal sampling policy, with a fixed seed
+                # for comparison. Measure a new request and its cached turn.
+                for name, prompt in prompts:
+                    turn_prompt = prompt
+                    for turn in range(2):
+                        case_name = f"{name}-sampled-{turn}"
+                        started = time.monotonic()
+                        result = request(port, "/completion", {"prompt": turn_prompt, "n_predict": 64,
+                            "seed": 42, "ignore_eos": True, "cache_prompt": turn > 0,
+                            "return_tokens": True}, timeout=180)
+                        elapsed = time.monotonic() - started
+                        timing, tokens = result["timings"], result["tokens"]
+                        if timing["predicted_n"] < 63 or len(tokens) != timing["predicted_n"]:
+                            raise RuntimeError("Incomplete normal-sampling qualification")
+                        exact = reference is None or tokens == reference[case_name]
+                        receipt["sampled_measurements"].append(dict(timing, name=case_name,
+                            wall_seconds=elapsed, tokens=tokens, exact_match=exact))
+                        turn_prompt += result["content"] + "\n\nProvide a concrete verification step.\n"
+                sampled = receipt["sampled_measurements"]
+                generated = sum(m["predicted_n"] for m in sampled)
+                receipt.update(sampled_decode_tps=generated / (sum(m["predicted_ms"] for m in sampled) / 1000),
+                               sampled_wall_tps=generated / sum(m["wall_seconds"] for m in sampled),
+                               sampled_exact_match=all(m["exact_match"] for m in sampled))
     except Exception as exc:
+        receipt["status"] = "failed"
         receipt["error"] = str(exc)
     finally:
         stop_process(process)
         with (LOGS / "speculation-benchmarks.jsonl").open("a") as file:
             file.write(json.dumps(receipt) + "\n")
-        print(json.dumps({k: v for k, v in receipt.items() if k not in ("argv", "measurements")}), flush=True)
+        print(json.dumps({k: v for k, v in receipt.items()
+                          if k not in ("argv", "measurements", "sampled_measurements")}), flush=True)
     return receipt
 
 
 def speculation_wins(candidate, current):
-    return (candidate.get("status") == "done" and candidate.get("exact_match")
+    greedy_wins = (candidate.get("status") == "done" and candidate.get("exact_match")
             and candidate["context"] == current["context"]
             and candidate["decode_tps"] >= current["decode_tps"] * 1.03
             and candidate["wall_tps"] >= current["wall_tps"] * 0.97)
+    if "sampled_decode_tps" in candidate or "sampled_decode_tps" in current:
+        return (greedy_wins and candidate.get("sampled_exact_match")
+                and "sampled_decode_tps" in current
+                and candidate.get("sampled_decode_tps", 0) >= current["sampled_decode_tps"] * 1.03
+                and candidate.get("sampled_wall_tps", 0) >= current["sampled_wall_tps"] * 0.97)
+    return greedy_wins
 
 
 def qualify_speculation():
@@ -2029,14 +2061,15 @@ def qualify_speculation():
     if str(requested).lower() != "auto":
         screen_context = min(screen_context, int(requested))
 
-    def measure(record, prompts, reference=None, check=False, context_limit=screen_context):
-        result = speculation_trial(record, prompts, reference, check, context_limit)
-        status["trials"].append({k: v for k, v in result.items() if k not in ("argv", "measurements")})
+    def measure(record, prompts, reference=None, check=False, context_limit=screen_context, check_sampled=False):
+        result = speculation_trial(record, prompts, reference, check, context_limit, check_sampled)
+        status["trials"].append({k: v for k, v in result.items()
+                                 if k not in ("argv", "measurements", "sampled_measurements")})
         atomic_json(SPECULATION_STATUS, status)
         return result
 
     def tokens(result):
-        return {m["name"]: m["tokens"] for m in result["measurements"]}
+        return {m["name"]: m["tokens"] for m in result["measurements"] + result["sampled_measurements"]}
 
     plain = speculation_profile(saved, "none")
     reference = measure(plain, SPECULATION_PROMPTS)
@@ -2096,11 +2129,11 @@ def qualify_speculation():
         if (candidate["profile"]["spec"] != "none" and not repeat.get("accepted")) or not speculation_wins(repeat, repeated_current) or not preserves(saved.get("quality") or {}, repeat.get("quality") or {}) or \
            not preserves(repeated_current.get("quality") or {}, repeat.get("quality") or {}):
             continue
-        held_reference = measure(plain, SPECULATION_HELD, context_limit=serving_context)
+        held_reference = measure(plain, SPECULATION_HELD, context_limit=serving_context, check_sampled=True)
         if held_reference["status"] != "done":
             continue
-        held_current = measure(saved, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context)
-        held_candidate = measure(candidate, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context)
+        held_current = measure(saved, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context, check_sampled=True)
+        held_candidate = measure(candidate, SPECULATION_HELD, tokens(held_reference), context_limit=serving_context, check_sampled=True)
         if held_current["status"] != "done" or not speculation_wins(held_candidate, held_current):
             continue
         winner, winner_result = candidate, repeat
@@ -2108,6 +2141,8 @@ def qualify_speculation():
         winner = dict(winner, quality=repeat["quality"],
                       speculation_decode_tps=held_candidate["decode_tps"],
                       speculation_wall_tps=held_candidate["wall_tps"],
+                      speculation_sampled_decode_tps=held_candidate["sampled_decode_tps"],
+                      speculation_sampled_wall_tps=held_candidate["sampled_wall_tps"],
                       speculation_qualification=SPECULATION_VERSION,
                       speculation_log=repeat["log"])
         updated = [winner] + [r for r in profiles if r["argv"] != winner["argv"]]
@@ -2120,7 +2155,8 @@ def qualify_speculation():
     status.update(phase="complete", profile_key=speculation_fingerprint(winner),
                   installed_decode_tps=current["decode_tps"], qualified_decode_tps=qualified["decode_tps"],
                   qualified_context=qualified["context"], full_context_verified=held_winner is not None,
-                  decode_screen_target_reached=held_winner is not None and min(qualified["decode_tps"], winner_result["decode_tps"]) >= TARGET_DECODE_TPS,
+                  qualified_sampled_decode_tps=qualified.get("sampled_decode_tps"),
+                  decode_screen_target_reached=held_winner is not None and min(qualified["decode_tps"], winner_result["decode_tps"], qualified["sampled_decode_tps"]) >= TARGET_DECODE_TPS,
                   selected_profile=winner["profile"])
     atomic_json(SPECULATION_STATUS, status)
 
@@ -2246,6 +2282,8 @@ def serve():
                     "benchmark_end_to_end_tps": record.get("score") if record.get("benchmark_version") == 2 else None,
                     "speculation_decode_tps": record.get("speculation_decode_tps"),
                     "speculation_wall_tps": record.get("speculation_wall_tps"),
+                    "speculation_sampled_decode_tps": record.get("speculation_sampled_decode_tps"),
+                    "speculation_sampled_wall_tps": record.get("speculation_sampled_wall_tps"),
                     "runtime_release": RUNTIME_RELEASE,
                     "runtime_digest": RUNTIME_DIGEST,
                     "context_plan": {key: value for key, value in attempt.items() if key != "argv"},

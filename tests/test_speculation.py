@@ -6,6 +6,7 @@ import shutil
 import struct
 import tempfile
 import unittest
+from types import SimpleNamespace
 from test_context_plan import functions
 
 
@@ -40,6 +41,47 @@ class SpeculationTests(unittest.TestCase):
                        dict(decode_tps=10.1), dict(wall_tps=4.0), dict(status="failed")):
             with self.subTest(change=change):
                 self.assertFalse(wins(dict(improved, **change), baseline))
+
+    def test_greedy_speedup_cannot_hide_normal_sampling_regression(self):
+        wins = functions("speculation_wins")["speculation_wins"]
+        baseline = dict(status="done", exact_match=True, context=1048576,
+                        decode_tps=10.0, wall_tps=5.0, sampled_exact_match=True,
+                        sampled_decode_tps=10.0, sampled_wall_tps=5.0)
+        improved = dict(baseline, decode_tps=16.0, sampled_decode_tps=12.0)
+        self.assertTrue(wins(improved, baseline))
+        for change in (dict(sampled_decode_tps=8.97), dict(sampled_exact_match=False),
+                       dict(sampled_wall_tps=4.0)):
+            with self.subTest(change=change):
+                self.assertFalse(wins(dict(improved, **change), baseline))
+
+    def test_normal_sampling_screen_uses_server_defaults_and_cached_turn(self):
+        calls = []
+
+        def request(port, route, payload, timeout):
+            calls.append(payload)
+            return {"tokens": list(range(64)), "content": " result",
+                    "timings": {"predicted_n": 64, "predicted_ms": 4000}}
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            scope = functions("speculation_trial", json=json, STATE=root, LOGS=root,
+                              RAM_RESERVE="auto", VRAM_RESERVE="auto", free_port=lambda: 17381,
+                              read_json=lambda *args: {},
+                              context_plan=lambda *args: {"argv": ["server"], "context": 1048576,
+                                                          "ram_reserve_mib": 3206},
+                              start=lambda *args, **kwargs: SimpleNamespace(actual_context=1048576),
+                              stop_process=lambda process: None, request=request)
+            record = {"profile": {"backend": "cpu"}, "argv": ["server"]}
+            result = scope["speculation_trial"](record, [("planning", "prompt")],
+                                                  check_sampled=True, context_limit=1048576)
+            self.assertEqual(result["status"], "done")
+            self.assertEqual(result["sampled_decode_tps"], 16.0)
+            self.assertEqual(calls[0]["temperature"], 0)
+            self.assertNotIn("temperature", calls[1])
+            self.assertNotIn("top_k", calls[1])
+            self.assertFalse(calls[1]["cache_prompt"])
+            self.assertTrue(calls[2]["cache_prompt"])
+            self.assertTrue(calls[2]["prompt"].startswith("prompt result"))
 
 
 class DFlashMetadataTests(unittest.TestCase):
