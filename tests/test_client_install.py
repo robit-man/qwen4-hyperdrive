@@ -1,8 +1,11 @@
 """Exercise client setup without downloading a model or changing a system service."""
 import ast
+import errno
+import fcntl
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -76,11 +79,72 @@ esac
                 env=env, capture_output=True, text=True, check=True,
             )
             self.assertEqual(log.read_text().splitlines(), [
-                f"install --global --prefix {home}/.local --no-audit --no-fund @opencode/cli@latest",
-                f"install --global --prefix {home}/.local --no-audit --no-fund freehand-local@latest",
+                f"install --global --prefix {home}/.local --no-audit --no-fund --ignore-scripts=false --include=optional @opencode/cli@latest",
+                f"install --global --prefix {home}/.local --no-audit --no-fund --ignore-scripts=false --include=optional freehand-local@latest",
             ])
             self.assertEqual((state / "agent-node-bin").read_text().strip(), str(fake))
             self.assertIn("freehand is ready.", done.stdout)
+
+    def test_opencode_repairs_uninitialized_native_binary_and_preserves_foreign_executable(self):
+        runtime = SETUP.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]
+        functions = [node for node in ast.parse(runtime).body if isinstance(node, ast.FunctionDef)
+                     and node.name in {"opencode_help", "ensure_opencode"}]
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            home = root / "home"
+            state = home / ".local/share/qwen4-hyperdrive"
+            local = home / ".local/bin"
+            local.mkdir(parents=True)
+            package = home / ".local/lib/node_modules/@opencode/cli/package.json"
+            package.parent.mkdir(parents=True)
+            package.write_text("{}")
+            stub = local / "opencode"
+            # The published npm placeholder is executable-marked text with no
+            # interpreter. Bash interprets it, but Python execve returns ENOEXEC.
+            payload = 'echo "postinstall script was not run" >&2\nexit 1\n'
+            stub.write_text(payload)
+            stub.chmod(0o755)
+            with self.assertRaises(OSError) as error:
+                subprocess.run([str(stub), "--help"], check=True)
+            self.assertEqual(error.exception.errno, errno.ENOEXEC)
+            fake = root / "bin"
+            fake.mkdir()
+            npm_log = root / "npm.log"
+            npm = fake / "npm"
+            npm.write_text('''#!/bin/sh
+printf '%s\\n' "$*" >> "$TEST_NPM_LOG"
+action=$1
+while [ "$#" -gt 0 ]; do
+    if [ "$1" = "--prefix" ]; then shift; prefix=$1; fi
+    shift
+done
+if [ "$action" = rebuild ] && [ "$TEST_FAIL_REBUILD" = yes ]; then exit 1; fi
+mkdir -p "$prefix/bin"
+printf '#!/bin/sh\\necho OpenCode --standalone --model\\n' > "$prefix/bin/opencode"
+chmod +x "$prefix/bin/opencode"
+''')
+            npm.chmod(0o755)
+            namespace = {"STATE": state, "HOME": home, "Path": Path, "os": os, "fcntl": fcntl,
+                         "shutil": shutil, "sys": sys, "subprocess": subprocess}
+            exec(compile(ast.Module(body=functions, type_ignores=[]), "hyperdrive.py", "exec"), namespace)
+            with patch.dict(os.environ, {"PATH": f"{fake}:/usr/bin:/bin", "TEST_NPM_LOG": str(npm_log),
+                                         "TEST_FAIL_REBUILD": "no"}):
+                executable, help_text = namespace["ensure_opencode"]()
+                self.assertEqual(executable, str(stub))
+                self.assertIn("--standalone", help_text)
+                self.assertIn("rebuild --global", npm_log.read_text())
+                self.assertIn("--ignore-scripts=false --include=optional", npm_log.read_text())
+                namespace["ensure_opencode"]()
+                self.assertEqual(len(npm_log.read_text().splitlines()), 1)
+
+                # Simulate an incompatible foreign executable obstructing npm.
+                stub.write_text(payload)
+                os.environ["TEST_FAIL_REBUILD"] = "yes"
+                executable, help_text = namespace["ensure_opencode"]()
+                self.assertEqual(executable, str(state / "agent-clients/bin/opencode"))
+                self.assertIn("--model", help_text)
+                self.assertEqual(stub.read_text(), payload)
+                self.assertIn("install --global", npm_log.read_text())
 
     def test_freehand_launcher_uses_ready_endpoint_and_context(self):
         runtime = SETUP.split("<<'PY'\n", 1)[1].split("\nPY\n", 1)[0]

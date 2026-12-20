@@ -126,8 +126,14 @@ install_agent_clients() {
             '@opencode/cli') command=opencode ;;
             freehand-local) command=freehand ;;
         esac
-        if npm install --global --prefix "$HOME/.local" --no-audit --no-fund "$package@latest" &&
-            "$HOME/.local/bin/$command" --version; then
+        if npm install --global --prefix "$HOME/.local" --no-audit --no-fund \
+            --ignore-scripts=false --include=optional "$package@latest" &&
+            python3 -c 'import subprocess, sys
+try:
+    sys.exit(subprocess.run([sys.argv[1], "--version"], timeout=20).returncode)
+except (OSError, subprocess.TimeoutExpired) as exc:
+    sys.exit(str(exc))' \
+                "$HOME/.local/bin/$command"; then
             echo "$command is ready."
         else
             echo "$package installation or startup failed; API service setup will continue." >&2
@@ -162,6 +168,7 @@ cat > "$DEPLOY_DIR/hyperdrive.py" <<'PY'
 
 import os
 import sys
+import fcntl
 import json
 import time
 import math
@@ -2698,7 +2705,68 @@ def client_executable(name):
     return shutil.which(name)
 
 
+def opencode_help():
+    candidates = [HOME / ".local/bin/opencode", STATE / "agent-clients/bin/opencode"]
+    candidates.extend(Path(directory) / "opencode" for directory in os.get_exec_path())
+    for path in dict.fromkeys(candidates):
+        if not path.is_file() or not os.access(path, os.X_OK):
+            continue
+        try:
+            result = subprocess.run([str(path), "--help"], capture_output=True, text=True,
+                                    errors="replace", timeout=20)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        help_text = result.stdout + result.stderr
+        if result.returncode == 0 and help_text.strip():
+            return str(path), help_text
+    return None
+
+
+def ensure_opencode():
+    ready = opencode_help()
+    if ready:
+        return ready
+
+    # An npm installation can leave the executable-marked placeholder behind
+    # if its native postinstall was disabled or failed. Repair it without
+    # restarting the inference server or overwriting another client's binary.
+    STATE.mkdir(parents=True, exist_ok=True)
+    with (STATE / "opencode-install.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        ready = opencode_help()
+        if ready:
+            return ready
+        npm = shutil.which("npm")
+        if not npm:
+            raise RuntimeError("OpenCode could not start and npm is unavailable. Run Hyperdrive setup to restore Node and npm.")
+
+        common = ["--global", "--no-audit", "--no-fund", "--ignore-scripts=false", "--include=optional"]
+        local = HOME / ".local"
+        commands = []
+        if (local / "lib/node_modules/@opencode/cli/package.json").is_file():
+            commands.append([npm, "rebuild", *common, "--prefix", str(local), "@opencode/cli"])
+        commands.append([npm, "install", *common, "--prefix", str(STATE / "agent-clients"),
+                         "@opencode/cli@latest"])
+
+        print("Repairing OpenCode's native executable…", flush=True)
+        for command in commands:
+            try:
+                subprocess.run(command, timeout=600, check=True)
+            except (OSError, subprocess.SubprocessError) as error:
+                print(f"OpenCode installation attempt failed: {error}", file=sys.stderr)
+                continue
+            ready = opencode_help()
+            if ready:
+                return ready
+        raise RuntimeError("OpenCode installation did not produce a usable native binary. See the npm installation errors above.")
+
+
 def client():
+    try:
+        opencode, help_text = ensure_opencode()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
+
     active = client_runtime()
 
     port = active["port"]
@@ -2712,21 +2780,6 @@ def client():
     )
 
     endpoint = f"http://127.0.0.1:{port}/v1"
-
-    opencode = client_executable("opencode")
-
-    if not opencode:
-        raise RuntimeError("OpenCode is not installed")
-
-    help_result = subprocess.run(
-        [opencode, "--help"],
-        capture_output=True,
-        text=True
-    )
-
-    help_text = (
-        help_result.stdout + help_result.stderr
-    )
 
     env = dict(os.environ)
 
@@ -2877,6 +2930,13 @@ elif mode == "speculation-qualify":
 
 elif mode == "client":
     client()
+
+elif mode == "repair-opencode":
+    try:
+        executable, _ = ensure_opencode()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
+    print(f"OpenCode is ready: {executable}")
 
 elif mode == "freehand":
     freehand_client()
@@ -3353,6 +3413,10 @@ if [[ -n "$STAGE_ONLY" ]]; then
     exit 0
 fi
 python3 "$DEPLOY_DIR/update.py" install-local "$DEPLOY_DIR"
+
+if ! python3 "$STATE/hyperdrive.py" repair-opencode; then
+    echo "OpenCode is not ready; qwen4-code will retry its repair on launch." >&2
+fi
 
 # ============================================================
 # RESUME INSTALLATION / REUSE PREVIOUS RESULTS

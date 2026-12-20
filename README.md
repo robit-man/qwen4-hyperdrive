@@ -155,6 +155,8 @@ The launcher waits for an inference-ready service, detects its active model cont
 
 OpenCode v2 uses a dedicated configuration directory rather than overwriting your existing global settings. Project-specific configuration still applies; global integrations in your normal OpenCode configuration are not automatically copied into the dedicated profile.
 
+The installer enables OpenCode's native-binary postinstall and verifies that the executable actually starts. If a previous npm installation left an unusable executable, `qwen4-code` automatically rebuilds the installed OpenCode package. If that fails, it installs a working copy in Hyperdrive's managed client directory and launches it without restarting the inference service.
+
 ## Freehand
 
 Start with the active local endpoint and model context:
