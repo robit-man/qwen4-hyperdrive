@@ -34,7 +34,7 @@ mkdir -p "$ROOT/models" "$ROOT/logs" "$STATE" "$HOME/.local/bin"
 
 MISSING=()
 
-for p in python3 curl ca-certificates acl pciutils; do
+for p in python3 curl ca-certificates acl pciutils xz-utils; do
     dpkg-query -W -f='${Status}' "$p" 2>/dev/null |
         grep -q 'install ok installed' || MISSING+=("$p")
 done
@@ -43,6 +43,86 @@ if ((${#MISSING[@]})); then
     sudo apt-get update
     sudo apt-get install -y "${MISSING[@]}"
 fi
+
+# Install the npm clients before the lengthy model download. Keep the client
+# runtime and npm global installation writable by the invoking user.
+ensure_npm() {
+    if command -v node >/dev/null && command -v npm >/dev/null &&
+        node -e 'process.exit(Number(process.versions.node.split(".")[0]) < 18 ? 1 : 0)' &&
+        npm --version >/dev/null 2>&1; then
+        dirname "$(readlink -f "$(command -v node)")" > "$STATE/agent-node-bin"
+        return
+    fi
+
+    local arch checksum release node_dir tmp archive
+    case "$(uname -m)" in
+        x86_64)
+            arch=x64
+            checksum=41cd79bb7877c81605a9e68ec4c91547774f46a40c67a17e34d7179ef11729df
+            ;;
+        aarch64|arm64)
+            arch=arm64
+            checksum=e7adfca03d9173276114a6f2219df1a7d25e1bfd6bbd771d3f839118a2053094
+            ;;
+        *)
+            echo "No managed Node build for $(uname -m)." >&2
+            return 1
+            ;;
+    esac
+    release="node-v24.14.0-linux-$arch"
+    node_dir="$STATE/$release"
+    if ! "$node_dir/bin/node" --version >/dev/null 2>&1; then
+        echo "Installing Node.js and npm for local agent clients..."
+        tmp=$(mktemp -d "$STATE/.node-install.XXXXXX") || return 1
+        archive="$tmp/$release.tar.xz"
+        if ! curl --retry 3 --connect-timeout 20 --max-time 300 -fsSL \
+            "https://nodejs.org/dist/v24.14.0/$release.tar.xz" -o "$archive" ||
+            ! printf '%s  %s\n' "$checksum" "$archive" | sha256sum --check --status ||
+            ! tar -xJf "$archive" -C "$tmp" ||
+            ! "$tmp/$release/bin/node" --version >/dev/null 2>&1; then
+            rm -rf "$tmp"
+            echo "Managed Node.js installation failed." >&2
+            return 1
+        fi
+        if [[ -e "$node_dir" ]]; then
+            mv "$node_dir" "$node_dir.previous.$(date +%s)" || return 1
+        fi
+        mv "$tmp/$release" "$node_dir" || return 1
+        rm -rf "$tmp"
+    fi
+    export PATH="$node_dir/bin:$PATH"
+    printf '%s\n' "$node_dir/bin" > "$STATE/agent-node-bin"
+    local command
+    for command in node npm npx; do
+        if [[ ! -e "$HOME/.local/bin/$command" && ! -L "$HOME/.local/bin/$command" ]]; then
+            ln -s "$node_dir/bin/$command" "$HOME/.local/bin/$command" || return 1
+        fi
+    done
+    npm --version >/dev/null
+}
+
+install_agent_clients() {
+    if ! ensure_npm; then
+        echo "npm unavailable; API service setup will continue." >&2
+        return
+    fi
+    local package command
+    for package in '@opencode/cli' freehand-local; do
+        case "$package" in
+            '@opencode/cli') command=opencode ;;
+            freehand-local) command=freehand ;;
+        esac
+        if npm install --global --prefix "$HOME/.local" --no-audit --no-fund "$package@latest" &&
+            "$HOME/.local/bin/$command" --version; then
+            echo "$command is ready."
+        else
+            echo "$package installation or startup failed; API service setup will continue." >&2
+        fi
+    done
+    hash -r
+}
+
+install_agent_clients
 
 # Stop only our existing managed service, if installed.
 if systemctl is-active --quiet "$SERVICE"; then
@@ -84,6 +164,11 @@ os.environ["PATH"] = (
     f"{HOME}/.local/bin:{HOME}/.opencode/bin:"
     + os.environ["PATH"]
 )
+node_bin_file = STATE / "agent-node-bin"
+if node_bin_file.is_file():
+    node_bin = node_bin_file.read_text().strip()
+    if node_bin and Path(node_bin).is_dir():
+        os.environ["PATH"] = f"{node_bin}:" + os.environ["PATH"]
 
 REF = os.getenv("REF", "b13504")
 SRC = ROOT / f"llama.cpp-{REF}"
@@ -1414,7 +1499,7 @@ def wait_ready(timeout=900):
 # OPENCODE CLIENT LAUNCHER
 # ============================================================
 
-def client():
+def client_runtime():
     status = subprocess.run(
         ["systemctl", "is-active", "--quiet", SERVICE]
     )
@@ -1422,7 +1507,11 @@ def client():
     if status.returncode != 0:
         run(["sudo", "systemctl", "start", SERVICE])
 
-    active = wait_ready()
+    return wait_ready()
+
+
+def client():
+    active = client_runtime()
 
     port = active["port"]
     ctx = active["context"]
@@ -1544,6 +1633,40 @@ def client():
 
     os.execvpe(args[0], args, env)
 
+def freehand_client():
+    active = client_runtime()
+    port = active["port"]
+    ctx = active["context"]
+    endpoint = f"http://127.0.0.1:{port}/v1"
+    freehand = shutil.which("freehand")
+    if not freehand:
+        raise RuntimeError("Freehand is not installed. Rerun setup to repair the npm client.")
+
+    # Keep the Hyperdrive connection and sessions separate from personal Freehand settings.
+    home = STATE / "client-config/freehand"
+    home.mkdir(parents=True, exist_ok=True)
+    config_file = home / "config.json"
+    config = read_json(config_file, {} if not config_file.exists() else None)
+    if not isinstance(config, dict):
+        raise RuntimeError(f"Invalid Freehand configuration: {config_file}")
+    config.update({
+        "provider": "openai-chat", "api_base": endpoint, "model": "qwen4",
+        "auth": "none", "context_window": ctx, "max_output_tokens": min(8192, ctx // 4)
+    })
+    options = config.setdefault("model_options", {})
+    if not isinstance(options, dict) or not isinstance(options.setdefault("qwen4", {}), dict):
+        raise RuntimeError(f"Invalid Freehand model options: {config_file}")
+    options["qwen4"].update(context_window=ctx, max_output_tokens=min(8192, ctx // 4))
+    atomic_json(config_file, config)
+
+    args = sys.argv[2:]
+    if args and not args[0].startswith("-"):
+        os.chdir(args.pop(0))
+    env = dict(os.environ, FREEHAND_HOME=str(home))
+    print(f"Freehand local endpoint: {endpoint} (context {ctx})", flush=True)
+    os.execvpe(freehand, [freehand, "--provider", "openai-chat",
+                        "--api-base", endpoint, "--model", "qwen4", *args], env)
+
 
 # ============================================================
 # MAIN
@@ -1559,6 +1682,9 @@ elif mode == "serve":
 
 elif mode == "client":
     client()
+
+elif mode == "freehand":
+    freehand_client()
 
 elif mode == "ready":
     print(json.dumps(
@@ -1581,18 +1707,6 @@ chmod 700 "$STATE/hyperdrive.py"
 # ============================================================
 
 python3 -u "$STATE/hyperdrive.py" prepare
-
-# ============================================================
-# INSTALL OPENCODE ONLY IF MISSING
-# ============================================================
-
-if ! command -v opencode >/dev/null; then
-    curl --http1.1 -fsSL https://opencode.ai/v2/install | bash || {
-        echo "OpenCode installation failed; API service remains usable."
-    }
-
-    hash -r
-fi
 
 # ============================================================
 # INSTALL PERSISTENT SYSTEM SERVICE
@@ -1632,6 +1746,12 @@ cat > "$HOME/.local/bin/qwen4-code" <<'EOF'
 #!/usr/bin/env bash
 set -e
 exec python3 "$HOME/.local/share/qwen4-hyperdrive/hyperdrive.py" client "$@"
+EOF
+
+cat > "$HOME/.local/bin/qwen4-freehand" <<'EOF'
+#!/usr/bin/env bash
+set -e
+exec python3 "$HOME/.local/share/qwen4-hyperdrive/hyperdrive.py" freehand "$@"
 EOF
 
 cat > "$HOME/.local/bin/qwen4ctl" <<'EOF'
@@ -1687,6 +1807,7 @@ EOF
 
 chmod +x "$HOME/.local/bin/qwen4-code"
 chmod +x "$HOME/.local/bin/qwen4ctl"
+chmod +x "$HOME/.local/bin/qwen4-freehand"
 
 # ============================================================
 # WAIT FOR SERVICE TO BE INFERENCE-READY
@@ -1724,6 +1845,14 @@ Start in a specific project:
 
 If ~/.local/bin is already in PATH:
     qwen4-code
+
+FREEHAND
+------------------------------------------------------------
+Start in current directory:
+    ~/.local/bin/qwen4-freehand
+
+Start in a specific project:
+    ~/.local/bin/qwen4-freehand /path/to/project
 
 SERVICE MANAGEMENT
 ------------------------------------------------------------

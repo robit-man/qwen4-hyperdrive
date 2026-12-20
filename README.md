@@ -1,6 +1,6 @@
 # Qwen4 Hyperdrive
 
-**Run Qwen4-35B-A3B locally on commodity hardware — with automatic inference optimization, a persistent API service, and OpenCode integration.**
+**Run Qwen4-35B-A3B locally on commodity hardware — with automatic inference optimization, a persistent API service, and OpenCode and Freehand integration.**
 
 ## Quickstart
 
@@ -10,13 +10,14 @@ Run on an Ubuntu/Debian machine as your normal user (not root):
 curl -fsSL https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/main/setup.sh | bash
 ```
 
-When installation and qualification finish, open any project in OpenCode:
+When installation and qualification finish, open any project in OpenCode or Freehand:
 
 ```bash
 ~/.local/bin/qwen4-code
+~/.local/bin/qwen4-freehand
 ```
 
-If `~/.local/bin` is on your `PATH`, simply run `qwen4-code`.
+If `~/.local/bin` is on your `PATH`, simply run `qwen4-code` or `qwen4-freehand`.
 
 The installer requests `sudo` when needed for packages, optional NVIDIA driver installation, and systemd setup. Review [setup.sh](setup.sh) before running it. The first installation can take considerable time, including a ~35.5 GB model download and multiple native inference benchmarks.
 
@@ -33,7 +34,10 @@ Hyperdrive is a self-contained Bash bootstrap for a hardware-adaptive [llama.cpp
 - Evaluates alternative importance-matrix GGUF quantizations when the reference capability checks are sufficient.
 - Promotes a faster configuration only after its speedup and applicable capability checks reproduce.
 - Installs a boot-enabled systemd service with automatic recovery and fallback profiles.
-- Installs OpenCode and provides a local OpenAI-compatible endpoint, web UI, health check and metrics.
+- Installs current OpenCode (`@opencode/cli`) and Freehand (`freehand-local`) directly from npm using a writable
+  user-local prefix. Installs a verified Node.js runtime when Node or npm is missing or too old. Freehand
+  automatically provisions its Python runtime and dependencies on first launch.
+- Provides a local OpenAI-compatible endpoint, web UI, health check and metrics.
 
 No dedicated GPU is required.
 
@@ -124,6 +128,20 @@ qwen4-code /path/to/project
 The launcher waits for an inference-ready service, detects its active model context and configures the provider **`qwenhyperdrive/qwen4`**. It supports OpenCode's current standalone configuration as well as its legacy provider configuration. If your project overrides the default model, select the local model using `/models`.
 
 OpenCode v2 uses a dedicated configuration directory rather than overwriting your existing global settings. Project-specific configuration still applies; global integrations in your normal OpenCode configuration are not automatically copied into the dedicated profile.
+
+## Freehand
+
+Start with the active local endpoint and model context:
+
+```bash
+qwen4-freehand
+qwen4-freehand /path/to/project
+qwen4-freehand -p "Summarize this project"
+```
+
+The launcher waits for the inference service, uses its OpenAI-compatible API and writes the active context window
+to an isolated Freehand configuration under `~/.local/share/qwen4-hyperdrive/client-config/freehand`. Existing
+personal Freehand settings and sessions remain available through the regular `freehand` command.
 
 If the commands are not found:
 
