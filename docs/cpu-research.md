@@ -59,6 +59,10 @@ The independent FreeHand run completed the original pytest issue `pytest-dev__py
 
 The agent inspected an adjacent newer pytest checkout containing the upstream fix and regression. Its completion demonstrates autonomous tool use in the available environment. An isolated SWE-bench qualification remains open. A redundant normal-service restart loop competed for CPU initially, and was stopped without altering the task or candidate instance. The recorded throughput includes that interval. [Task receipt](../research/receipts/shuttle-autonomous-pytest-10051.json), [agent patch](../research/receipts/shuttle-autonomous-pytest-10051.patch).
 
+### Sparse indexer reuse screen
+
+A workstation candidate shared pooled-key conversion across query tiles, paired F32 scoring across heads and omitted indexer query scoring when all pools were selected. All 12 short-prefix and three 5,384-token-prefix full-vocabulary digest comparisons matched the original. At the longer prefix, evaluated throughput moved from 13.84 to 14.14 TPS at batch 1, 46.60 to 45.25 at batch 8 and 64.00 to 59.77 at batch 64. Warmed prefill remained approximately 77 seconds. The candidate was rejected for mixed performance. [Measurements](../research/receipts/workstation-indexer-reuse-screen.json).
+
 ## Reproducible evaluation
 
 Record the target and engine identities, CPU and RAM topology, active context, threading and batch sizes, prompt and committed-token counts, decode and total elapsed time, actual proposed and accepted tokens, and token-ID comparisons. Keep failed and timed-out trials. Run short diagnostic trials while the endpoint is idle and restore the active service after them. For sustained speed, measure deployed `/metrics` committed tokens and prediction time across a completed normal FreeHand session. Submit an original public issue once without solution hints, retain the complete tool and completion receipt, and independently apply the held-out test patch after the model finishes. Preserve both required regression tests and existing passing tests. The SWE-bench Verified data revision for the task panel is `c104f840cc67f8b6eec6f759ebc8b2693d585d4a`.
