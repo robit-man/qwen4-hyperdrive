@@ -71,6 +71,18 @@ class UpdateTests(unittest.TestCase):
         self.assertEqual(self.restarts, [23])
         self.assertEqual(self.status["installed_revision"], self.revision)
 
+    def test_backend_preparation_rechecks_inference_idle_before_restart(self):
+        (self.state / "profiles.json").write_text(json.dumps([{"profile": {"backend": "cpu"}}]))
+        checked = []
+        self.u["prepare_updated_backend"] = lambda candidate: checked.append(candidate)
+        idle_states = iter([True, False])
+        self.u["idle"] = lambda pid: next(idle_states)
+        self.run_check()
+        self.assertEqual(checked, [self.candidate])
+        self.assertEqual(self.status["phase"], "waiting for inference to be idle")
+        self.assertEqual(self.restarts, [])
+        self.assertEqual(self.u["CURRENT"].resolve(), self.previous)
+
     def test_unchanged_runtime_preserves_generation_and_settings(self):
         settings = self.state / "settings.json"
         settings.write_text('{"port":17382,"context":131072}')

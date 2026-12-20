@@ -28,6 +28,35 @@ def functions(*names, **overrides):
 
 
 class ContextTests(unittest.TestCase):
+    def test_pinned_q8_mtp_budget_requires_verified_model_and_geometry(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "draft.gguf"
+            path.write_bytes(b"known draft")
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            scope = functions("verified_q8_mtp_draft", "argument", "sha256_file", hashlib=hashlib,
+                              DRAFTERS={"mtp-q4": ("repo", "rev", "filename", path.stat().st_size, digest)})
+            args = ["server", "--spec-type", "ngram-mod,draft-mtp", "--spec-draft-type-k", "q8_0",
+                    "--spec-draft-type-v", "q8_0", "-np", "1", "-b", "1024", "-ub", "512"]
+            check = scope["verified_q8_mtp_draft"]
+            self.assertTrue(check(args, str(path)))
+            self.assertFalse(check([*args, "--spec-draft-n-max", "12"], str(path)))
+            path.write_bytes(b"unknown MTP")
+            self.assertFalse(check(args, str(path)))
+
+    def test_verified_draft_budget_retains_full_allocation_and_margin(self):
+        scope = functions("estimate_context", "argument", "estimator_args",
+                          subprocess=type("Subprocess", (), {"run": staticmethod(lambda *a, **k:
+                              subprocess.CompletedProcess([], 0, "Host 18809 13668 1939\n", ""))}),
+                          shared_gpu_memory=lambda: False, model_size_mib=lambda _: 1037)
+        record = {"argv": ["server", "-m", "target", "--spec-type", "draft-mtp", "-md", "draft",
+                           "--cache-ram", "1024"], "profile": {"backend": "cpu"}}
+        estimate = scope["estimate_context"]
+        unverified = estimate(record, "fit", 1048576, {}, 1024, 33876)["host_mib"]
+        verified = estimate(dict(record, verified_q8_mtp_draft=True), "fit", 1048576, {}, 1024, 33876)["host_mib"]
+        self.assertEqual(unverified - verified, 8192 + 1024 - 1360 - 2048)
+        self.assertEqual(verified, 33876 + 13668 + 1939 + 1024 + 512 + 1037 + 1360 + 2048)
+
     def test_context_grows_with_available_ram_and_respects_manual_cap(self):
         memory = {"total_mib": 65536, "available_mib": 56000}
         scope = functions("context_plan", "argument", "reserve_mib", "change_arg",

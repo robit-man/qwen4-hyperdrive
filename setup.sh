@@ -172,6 +172,7 @@ import shutil
 import hashlib
 import shlex
 import struct
+import tempfile
 import pathlib
 import subprocess
 import urllib.request
@@ -589,6 +590,14 @@ def original_model():
 # BUILD ONLY IF NECESSARY
 # ============================================================
 
+def build_dependencies():
+    apt([
+        "build-essential", "cmake", "ninja-build",
+        "git", "pkg-config", "libopenblas-dev",
+        "libcurl4-openssl-dev", "ccache", "zstd"
+    ])
+
+
 def build(kind, nvcc=None):
 
     directory = ROOT / f"build-{REF}-{kind}"
@@ -598,12 +607,7 @@ def build(kind, nvcc=None):
         print(f"Reusing compiled backend: {binary}")
         return str(binary)
 
-    apt([
-        "build-essential", "cmake", "ninja-build",
-        "git", "pkg-config", "libopenblas-dev",
-        "libcurl4-openssl-dev", "ccache", "zstd"
-    ])
-
+    build_dependencies()
     if not (SRC / ".git").exists():
         run([
             "git", "clone", "--depth", "1",
@@ -676,6 +680,118 @@ def build(kind, nvcc=None):
         ])
 
     return str(binary)
+
+
+# This backend is kept separate from stock llama.cpp. The patch set is
+# immutable so a future installer update cannot silently change the engine.
+EXACT_PATCH_REVISION = "c9489591d3925225bd36eda874fe5abe83adbf21"
+EXACT_LLAMA_COMMIT = "53e4a1aa6f88a40e9046d23f43b28e9d6c32b8ee"
+EXACT_PATCHES = {
+    "llama-b13504-exact-verification.patch": "710dcb1c3eeed5768d4258d9890d7313a90bc8aec8a0803447e7d8a203b6bd68",
+    "llama-b13504-mtp-updates-only.patch": "c14cd8cde03b690f1519fbb99ef8cd33499dc1ec4ee0d7f85559ffbc56ef01aa",
+    "llama-b13504-lazy-cpu-kv.patch": "c28f1b866a4053183e670f72e96a9c709c23ccd46c426ef0f1fa51b6b12b29d7",
+}
+EXACT_BACKEND = ROOT / "build-b13504-cpu-exact-v1"
+
+
+def exact_cpu_supported():
+    return (REF == "b13504" and os.uname().machine == "x86_64"
+            and "avx2" in Path("/proc/cpuinfo").read_text().split())
+
+
+def exact_cpu_executable():
+    wrapper = EXACT_BACKEND / "qualified-bin/llama-server"
+    marker = read_json(EXACT_BACKEND / "backend.json", {}) or {}
+    if (marker.get("patches") == EXACT_PATCHES and os.access(wrapper, os.X_OK)
+            and os.access(wrapper.with_name("llama-fit-params"), os.X_OK)
+            and os.access(EXACT_BACKEND / "bin/llama-server", os.X_OK)
+            and os.access(EXACT_BACKEND / "bin/llama-fit-params", os.X_OK)):
+        return str(wrapper)
+    return None
+
+
+def exact_cpu_wrappers(directory):
+    flags = ("EXACT_VERIFY", "PAIR_Q4", "PAIR_Q6", "PAIR_F32", "QUAD_Q4", "QUAD_Q6", "MANY_Q6",
+             "STATIC_EXPERTS", "Q4_DIRECT_LAYOUT", "SUFFIX_DRAFT", "INDEXED_SUFFIX", "MTP_CACHE_ONLY",
+             "MTP_CACHE_KEYS_ONLY", "LAZY_CPU_KV_ZERO")
+    environment = {f"HYPERDRIVE_{name}": "1" for name in flags}
+    environment.update(HYPERDRIVE_MTP_VOCAB="32768", HYPERDRIVE_VERIFY_THREADS=str(L),
+                       LD_LIBRARY_PATH=str(directory / "bin"))
+    wrappers = directory / "qualified-bin"
+    wrappers.mkdir(parents=True, exist_ok=True)
+    for name in ("llama-server", "llama-fit-params"):
+        content = "#!/bin/sh\nset -eu\n" + "".join(
+            f"export {key}={shlex.quote(value)}\n" for key, value in environment.items())
+        content += f'exec {shlex.quote(str(directory / "bin" / name))} "$@"\n'
+        wrapper = wrappers / name
+        temporary = wrapper.with_suffix(".tmp")
+        temporary.write_text(content)
+        temporary.chmod(0o700)
+        temporary.replace(wrapper)
+    atomic_json(directory / "backend.json", {"patches": EXACT_PATCHES, "source_commit": EXACT_LLAMA_COMMIT})
+    return str(wrappers / "llama-server")
+
+
+def build_exact_cpu():
+    found = exact_cpu_executable()
+    if found:
+        return found
+    if not exact_cpu_supported():
+        return None
+    build_dependencies()
+    build("cpu")
+    if not (SRC / ".git").exists():
+        run(["git", "clone", "--depth", "1", "--branch", REF,
+             "https://github.com/ggml-org/llama.cpp.git", SRC])
+    if capture(["git", "-C", SRC, "rev-parse", "HEAD"]) != EXACT_LLAMA_COMMIT:
+        raise RuntimeError("Stock source does not match the pinned exact CPU patch set")
+    source = ROOT / "llama.cpp-b13504-exact-v1"
+    if not source.exists():
+        with tempfile.TemporaryDirectory(prefix=".exact-source-", dir=ROOT) as name:
+            checkout = Path(name) / "source"
+            run(["git", "clone", "--local", "--no-checkout", SRC, checkout])
+            run(["git", "-C", checkout, "checkout", "--detach", EXACT_LLAMA_COMMIT])
+            for filename, digest in EXACT_PATCHES.items():
+                patch = Path(name) / filename
+                url = f"https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/{EXACT_PATCH_REVISION}/research/{filename}"
+                with OPENER.open(url, timeout=60) as response:
+                    patch.write_bytes(response.read())
+                if sha256_file(patch) != digest:
+                    raise RuntimeError(f"Exact CPU patch integrity failed: {filename}")
+                run(["git", "-C", checkout, "apply", "--check", patch])
+                run(["git", "-C", checkout, "apply", patch])
+            checkout.rename(source)
+    print("Building the locally optimized exact CPU backend", flush=True)
+    args = ["cmake", "-S", str(source), "-B", str(EXACT_BACKEND), "-G", "Ninja",
+            "-DCMAKE_BUILD_TYPE=Release", "-DGGML_NATIVE=ON", "-DGGML_OPENMP=ON",
+            "-DGGML_BLAS=ON", "-DGGML_BLAS_VENDOR=OpenBLAS", "-DGGML_LLAMAFILE=ON",
+            "-DGGML_CCACHE=ON", "-DLLAMA_BUILD_TESTS=OFF", "-DGGML_CUDA=OFF", "-DGGML_CPU_REPACK=ON"]
+    jobs = max(1, min(L, 8, available_ram() // 2048))
+    compile_args = ["cmake", "--build", str(EXACT_BACKEND), "--target", "llama-server", "llama-fit-params",
+                    "-j", str(jobs)]
+    try:
+        run(args + ["-DGGML_LTO=ON"])
+        run(compile_args)
+    except subprocess.CalledProcessError:
+        run(args + ["-DGGML_LTO=OFF"])
+        run(compile_args)
+    return exact_cpu_wrappers(EXACT_BACKEND)
+
+
+def prepare_exact_cpu(profiles=None):
+    profiles = profiles or read_json(STATE / "profiles.json", [])
+    settings = read_json(STATE / "settings.json", {}) or {}
+    if (not profiles or profiles[0]["profile"].get("backend") != "cpu"
+            or not settings.get("optimize_speculation", True) or not exact_cpu_supported()):
+        return None
+    try:
+        model = argument(profiles[0]["argv"], "-m", None)
+        if gguf_context_limit(model, return_arch=True)[0] != "qwen4exp":
+            return None
+        return build_exact_cpu()
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"Exact CPU backend unavailable; retaining stock support: {exc}", flush=True)
+        return None
 
 
 def cuda_backend():
@@ -993,7 +1109,15 @@ def estimate_context(record, tool, ctx, devices, gpu_margin, model_mib):
         # Bound the full-context F16 draft KV even when sliding attention
         # lowers actual allocation. The draft always resides on the CPU.
         draft_bytes_per_token = 5120 if "dflash" in speculative else 8192
-        host += model_size_mib(draft_model) + math.ceil(ctx * draft_bytes_per_token / MIB) + 1024
+        draft_overhead = 1024
+        if record.get("verified_q8_mtp_draft"):
+            # The pinned single-block MTP uses 1088 bytes of Q8 K/V and 272
+            # bytes of Q8 indexer keys per token. Its full-context native
+            # compute reservation was 970 MiB. Retain 2 GiB of additional
+            # space for compute, bookkeeping and graph growth.
+            draft_bytes_per_token = 1360
+            draft_overhead = 2048
+        host += model_size_mib(draft_model) + math.ceil(ctx * draft_bytes_per_token / MIB) + draft_overhead
     gpu = {name: model + extra * (kv + compute) for name, (model, kv, compute) in rows.items() if model + kv + compute}
     if any(name not in devices for name in gpu):
         return None
@@ -1004,6 +1128,10 @@ def estimate_context(record, tool, ctx, devices, gpu_margin, model_mib):
 
 def context_plan(record, requested, ram_setting, vram_setting):
     args = record["argv"]
+    record = dict(record, verified_q8_mtp_draft=False)
+    draft = argument(args, "-md", argument(args, "--spec-draft-model", None))
+    if draft:
+        record["verified_q8_mtp_draft"] = verified_q8_mtp_draft(args, draft)
     model = argument(args, "-m", None)
     native = gguf_context_limit(model)
     ceiling = native if requested is None or requested == "auto" else min(native, int(requested))
@@ -1820,6 +1948,8 @@ def prepare():
         profiles = fresh_install()
 
     atomic_json(STATE / "profiles.json", profiles)
+    if os.getenv("OPTIMIZE_SPECULATION", "1") == "1":
+        prepare_exact_cpu(profiles)
 
     preferred = int(os.getenv("PORT", "17381"))
 
@@ -1864,7 +1994,7 @@ def prepare():
 # SPECULATIVE DECODING QUALIFICATION
 # ============================================================
 
-SPECULATION_VERSION = 4
+SPECULATION_VERSION = 5
 TARGET_DECODE_TPS = 30.0
 SPECULATION_STATUS = STATE / "speculation-qualification.json"
 DRAFTERS = {
@@ -1875,6 +2005,22 @@ DRAFTERS = {
                "mtp-Qwen4-35B-A3B-Q4_0.gguf", 1087188640,
                "a0ffbc982c16e9a51d47a1cd71259ee1aef68bcf37f1435b1d6df23949e2ae57"),
 }
+
+
+def verified_q8_mtp_draft(args, draft):
+    if ("draft-mtp" not in argument(args, "--spec-type", "none")
+            or argument(args, "--spec-draft-type-k", "") != "q8_0"
+            or argument(args, "--spec-draft-type-v", "") != "q8_0"
+            or int(argument(args, "-np", 1)) != 1
+            or int(argument(args, "-b", 1024)) > 1024
+            or int(argument(args, "-ub", 512)) > 512
+            or int(argument(args, "--spec-draft-n-max", 6)) > 6
+            or int(argument(args, "--spec-ngram-mod-n-max", 63)) > 63):
+        return False
+    _, _, _, size, digest = DRAFTERS["mtp-q4"]
+    path = Path(draft)
+    return path.stat().st_size == size and sha256_file(path) == digest
+
 SPECULATION_PROMPTS = (
     ("prose", "Explain how a distributed append-only event log handles a failed node and a network partition. Include a concrete example.\n"),
     ("code", "Write a Python function that reads an iterable of JSON strings, validates required keys id and status, collects the invalid records with line numbers, and returns the valid records. Include type annotations and a short example.\n```python\n"),
@@ -1958,6 +2104,27 @@ def speculation_profile(record, kind, tokens=0, draft=None):
     else:
         args += ["--spec-type", "none"]
     return dict(record, argv=args, profile=profile)
+
+
+def exact_hybrid_profile(record, executable, draft, tokens=6):
+    plain = speculation_profile(record, "none")
+    args = plain["argv"][:-2]
+    args[0] = executable
+    args += ["--spec-type", "ngram-mod,draft-mtp", "-md", draft,
+             "--spec-draft-ngl", "0", "--spec-draft-n-max", str(tokens), "--spec-draft-p-min", "0.6",
+             "--spec-draft-override-tensor", "output\\.weight=CPU",
+             "--spec-ngram-mod-n-match", "12", "--spec-ngram-mod-n-min", "1",
+             "--spec-ngram-mod-n-max", "63", "--spec-draft-type-k", "q8_0", "--spec-draft-type-v", "q8_0"]
+    profile = dict(plain["profile"], spec="exact-hybrid", exact_cpu_backend=True,
+                   draft_path=draft, draft_tokens=tokens)
+    return dict(plain, argv=args, profile=profile)
+
+
+def exact_suffix_profile(record, executable):
+    candidate = speculation_profile(record, "ngram-short", 63)
+    candidate["argv"][0] = executable
+    candidate["profile"].update(spec="exact-suffix", exact_cpu_backend=True)
+    return candidate
 
 
 def speculation_fingerprint(record):
@@ -2071,7 +2238,10 @@ def qualify_speculation():
     def tokens(result):
         return {m["name"]: m["tokens"] for m in result["measurements"] + result["sampled_measurements"]}
 
-    plain = speculation_profile(saved, "none")
+    stock = next((record for record in profiles if not record["profile"].get("exact_cpu_backend")
+                  and record["profile"].get("backend") == saved["profile"].get("backend")
+                  and argument(record["argv"], "-m", None) == argument(saved["argv"], "-m", None)), saved)
+    plain = speculation_profile(stock, "none")
     reference = measure(plain, SPECULATION_PROMPTS)
     if reference["status"] != "done":
         raise RuntimeError("Could not establish a non-speculative reference")
@@ -2104,6 +2274,8 @@ def qualify_speculation():
                          speculation_qualification=SPECULATION_VERSION, speculation_log=held["log"])
         if checked_quality is not None:
             qualified["quality"] = checked_quality
+        if record["profile"].get("exact_cpu_backend"):
+            qualified["minimum_context"] = held["context"]
         updated = [qualified] + [r for r in profiles if r["argv"] != qualified["argv"]]
         previous = read_json(ROOT / "winner.json", {}) or {}
         atomic_json(ROOT / "winner.json", {**previous, "winner": qualified, "fallback": saved})
@@ -2124,11 +2296,40 @@ def qualify_speculation():
                   selected_profile=winner["profile"])
     atomic_json(SPECULATION_STATUS, status)
 
+    # Screen the optimized native engine first. The target and ordinary
+    # sampler remain authoritative, including for normal-sampling followups.
+    executable = exact_cpu_executable()
+    if executable and not winner["profile"].get("exact_cpu_backend"):
+        try:
+            repo, revision, filename, size, digest = DRAFTERS["mtp-q4"]
+            draft = download(repo, filename, size / 1e9, revision=revision,
+                             pinned_size=size, pinned_sha256=digest)
+            candidate = exact_hybrid_profile(plain, executable, draft)
+            if context_plan(candidate, requested, ram, vram)["context"] < serving_context:
+                raise RuntimeError("Exact CPU candidate would reduce the fitted serving context")
+            measured = measure(candidate, SPECULATION_PROMPTS, oracle, check=True)
+            if (measured.get("accepted") and speculation_wins(measured, winner_result)
+                    and preserves(saved.get("quality") or {}, measured.get("quality") or {})):
+                held = measure(candidate, SPECULATION_HELD, tokens(held_reference),
+                               context_limit=serving_context, check_sampled=True)
+                if speculation_wins(held, held_winner):
+                    winner_result, held_winner = measured, held
+                    winner = persist(candidate, held, measured.get("quality"))
+                    status.update(full_context_verified=True, qualified_context=held["context"],
+                                  qualified_sampled_decode_tps=held["sampled_decode_tps"],
+                                  selected_profile=winner["profile"])
+                    atomic_json(SPECULATION_STATUS, status)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            status["trials"].append({"profile": "exact-hybrid", "status": "rejected", "error": str(exc)})
+            atomic_json(SPECULATION_STATUS, status)
+
     candidates = [(plain, reference)]
     # Short model-free drafts reduce the expert-union cost identified in
     # Cascade. The external heads keep all final tokens target-verified.
-    variants = [speculation_profile(saved, "ngram-short", 4),
-                speculation_profile(saved, "ngram-multi", 4)]
+    variants = [speculation_profile(stock, "ngram-short", 4),
+                speculation_profile(stock, "ngram-multi", 4)]
+    if executable:
+        variants.insert(0, exact_suffix_profile(stock, executable))
     for name, lengths in (("mtp-q4", (1, 2)), ("dflash2-q4", (2, 4))):
         repo, revision, filename, size, digest = DRAFTERS[name]
         try:
@@ -2136,7 +2337,9 @@ def qualify_speculation():
                              pinned_size=size, pinned_sha256=digest)
             if name.startswith("dflash2"):
                 draft = prepare_qwen4_dflash(draft, digest)
-            variants.extend(speculation_profile(saved, name, n, draft) for n in lengths)
+            elif executable:
+                variants.insert(0, exact_hybrid_profile(stock, executable, draft, tokens=3))
+            variants.extend(speculation_profile(stock, name, n, draft) for n in lengths)
         except Exception as exc:
             status["trials"].append({"profile": name, "status": "unavailable", "error": str(exc)})
             atomic_json(SPECULATION_STATUS, status)
@@ -2289,11 +2492,17 @@ def serve():
             print(f"Context planning failed for {record['profile'].get('backend')}: {exc}", flush=True)
             continue
         chosen = plan["context"]
-        minimum = min(4096, chosen)
+        qualified_minimum = record.get("minimum_context", 0)
+        if requested not in (None, "auto"):
+            qualified_minimum = min(qualified_minimum, int(requested))
+        minimum = max(min(4096, chosen), qualified_minimum)
+        if chosen < minimum:
+            print(f"Profile cannot retain its qualified {minimum:,}-token context; trying fallback", flush=True)
+            continue
         contexts = list(dict.fromkeys([chosen, max(minimum, chosen * 3 // 4 // CONTEXT_STEP * CONTEXT_STEP),
                                       max(minimum, chosen // 2 // CONTEXT_STEP * CONTEXT_STEP),
                                       min(chosen, record.get("context", chosen)), min(chosen, 8192), minimum]))
-        contexts = sorted(contexts, reverse=True)
+        contexts = sorted((ctx for ctx in contexts if ctx >= minimum), reverse=True)
 
         for ctx in contexts:
             p = None
@@ -2323,6 +2532,8 @@ def serve():
                             raise RuntimeError(f"Device {name} is below its VRAM reserve")
 
                 actual = p.actual_context
+                if actual < minimum:
+                    raise RuntimeError("Inference did not retain the profile's qualified context")
                 atomic_json(active, {
                     "port": port,
                     "context": actual,
@@ -2655,6 +2866,9 @@ mode = sys.argv[1]
 if mode == "prepare":
     prepare()
 
+elif mode == "prepare-exact":
+    prepare_exact_cpu()
+
 elif mode == "serve":
     serve()
 
@@ -2942,6 +3156,30 @@ def finish_update(status):
     prune(status)
 
 
+def prepare_updated_backend(candidate):
+    profiles = read_json(STATE / "profiles.json", [])
+    if not profiles or profiles[0]["profile"].get("backend") != "cpu":
+        return
+    # Keep the existing endpoint available during the optional native build.
+    try:
+        process = subprocess.Popen(["nice", "-n", "10", sys.executable,
+                                    str(candidate / "hyperdrive.py"), "prepare-exact"], start_new_session=True)
+    except OSError as exc:
+        print(f"Optional exact CPU build unavailable: {exc}", flush=True)
+        return
+    try:
+        if process.wait(timeout=1500):
+            print("Optional exact CPU build failed; retaining stock backend", flush=True)
+    except subprocess.TimeoutExpired:
+        os.killpg(process.pid, signal.SIGTERM)
+        try:
+            process.wait(timeout=15)
+        except subprocess.TimeoutExpired:
+            os.killpg(process.pid, signal.SIGKILL)
+            process.wait()
+        print("Optional exact CPU build timed out; retaining stock backend", flush=True)
+
+
 def check(status):
     if status.get("phase") == "rolling back":
         rollback(status)
@@ -2985,6 +3223,13 @@ def check(status):
         if state != "active" or not idle(pid):
             save_status(status, phase="waiting for inference to be idle", pending_revision=revision, error=None)
             prune(status)
+            return
+    if runtime_changed and (STATE / "profiles.json").is_file():
+        save_status(status, phase="preparing optional CPU backend", pending_revision=revision, error=None)
+        prepare_updated_backend(candidate)
+        state, pid = service_state()
+        if state not in ("inactive", "failed") and (state != "active" or not idle(pid)):
+            save_status(status, phase="waiting for inference to be idle", pending_revision=revision, error=None)
             return
     save_status(status, phase="activating", pending_revision=revision, previous_release=previous.name,
                 previous_revision=status.get("installed_revision"), restart_required=runtime_changed, error=None)

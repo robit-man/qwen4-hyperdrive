@@ -27,6 +27,7 @@ Hyperdrive is a self-contained Bash bootstrap for a hardware-adaptive [llama.cpp
 
 - Detects physical CPU cores, logical threads and available memory.
 - Compiles llama.cpp natively with OpenMP, OpenBLAS, CPU weight repacking, and optimized matrix kernels, with a link-time optimization fallback.
+- On supported AVX2 CPU hosts, builds an independent, pinned exact-verification backend and screens hybrid and suffix proposals against the installed target. Native greedy and normal-sampling token equality, measured throughput, and fitted context govern selection. The original backend remains available for recovery.
 - Detects NVIDIA hardware, attempts CUDA setup when applicable, and retains CPU inference as a fallback.
 - Reuses existing model weights, Ollama blobs, compiled binaries and qualified benchmark profiles.
 - Resumes interrupted GGUF downloads over HTTP/1.1, with retries and SHA-256 verification when remote checksum metadata is available.

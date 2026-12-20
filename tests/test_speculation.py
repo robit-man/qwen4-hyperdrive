@@ -11,6 +11,20 @@ from test_context_plan import functions
 
 
 class SpeculationTests(unittest.TestCase):
+    def test_exact_hybrid_keeps_target_sampler_and_context(self):
+        original = {"argv": ["stock", "-m", "target.gguf", "-c", "1048576", "-t", "4",
+                              "-ctk", "q8_0", "-ctv", "q8_0", "--spec-type", "none"],
+                    "context": 1048576, "profile": {"backend": "cpu", "spec": "none"}}
+        scope = functions("speculation_profile", "exact_hybrid_profile")
+        candidate = scope["exact_hybrid_profile"](original, "exact", "mtp.gguf")
+        self.assertEqual(candidate["argv"][:11], ["exact", *original["argv"][1:11]])
+        self.assertEqual(candidate["context"], 1048576)
+        self.assertEqual(candidate["profile"]["spec"], "exact-hybrid")
+        self.assertIn("ngram-mod,draft-mtp", candidate["argv"])
+        self.assertNotIn("--temp", candidate["argv"])
+        self.assertNotIn("--top-k", candidate["argv"])
+        self.assertEqual(original["argv"][0], "stock")
+
     def test_proposal_changes_preserve_full_target_and_runtime_controls(self):
         profile = {
             "argv": ["server", "-m", "target.gguf", "-c", "1048576", "-ngl", "0",
@@ -105,7 +119,7 @@ class SpeculationTests(unittest.TestCase):
             def unavailable(*args, **kwargs):
                 raise OSError("optional draft unavailable")
 
-            scope = functions("qualify_speculation", "speculation_wins", json=json, STATE=root, ROOT=root,
+            scope = functions("qualify_speculation", "speculation_wins", "argument", json=json, STATE=root, ROOT=root,
                               SPECULATION_STATUS=root / "status.json", SPECULATION_VERSION=4, TARGET_DECODE_TPS=30,
                               SPECULATION_PROMPTS=[("case", "prompt")], SPECULATION_HELD=[("case", "held")],
                               DRAFTERS={name: ("repo", "rev", "file", 1, "digest") for name in ("mtp-q4", "dflash2-q4")},
@@ -113,7 +127,8 @@ class SpeculationTests(unittest.TestCase):
                               read_json=lambda path, default=None: json.loads(path.read_text()) if path.exists() else default,
                               atomic_json=lambda path, data: path.write_text(json.dumps(data)),
                               speculation_profile=lambda record, kind, *args: {**record, "argv": [kind], "profile": {"spec": kind}},
-                              speculation_trial=trial, context_plan=lambda *args: {"context": 1048576}, download=unavailable)
+                              speculation_trial=trial, context_plan=lambda *args: {"context": 1048576},
+                              exact_cpu_executable=lambda: None, download=unavailable)
             scope["qualify_speculation"]()
             profiles = json.loads((root / "profiles.json").read_text())
             self.assertEqual(profiles[0]["profile"]["spec"], "none")
