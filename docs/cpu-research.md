@@ -95,7 +95,16 @@ A new MTP cache-update-only graph omits the pooled-read inputs (`pool_cells`, `p
 
 The i3 full-context task runtime had about 32.9 GiB of anonymous memory resident and 23.5 GiB of file-backed memory at the sampled point. A Linux-only experiment replaces large zero clears of exclusively owned anonymous CPU buffers with a page-aligned `MADV_DONTNEED` operation and explicitly clears unaligned edges. Nonzero clears and external buffers retain ordinary byte writes. The 256 MiB-plus-123-byte byte test checked complete zero and nonzero patterns, repeated clears, and preservation of adjacent external memory. Private memory after zeroing fell from 262,408 KiB for ordinary clearing to 636 KiB with lazy clearing (262,776 KiB immediately before that clear). The initial external-buffer test used an unaligned pointer and the GGML alignment assertion rejected it; the corrected aligned test passed. [Original clearing](../research/receipts/workstation-eager-zero.json), [lazy clearing](../research/receipts/workstation-lazy-zero.json).
 
-On the workstation at the actual 1,048,576-token context, eager and lazy clearing matched all six seeded outputs. Ready anonymous PSS fell from 29,669,536 to 15,742,960 KiB (13.28 GiB saved). Startup changed from 23.03 to 16.01 seconds. Mean committed decode rate was 16.28 versus 16.56 TPS, with total six-request wall times of 53.84 and 54.07 seconds. The virtual context and the original full-occupancy memory budget remain intact. [Full-context memory receipt](../research/receipts/workstation-lazy-full-context.jsonl). Qualification on the actual i3 is queued behind the independent task and normal service recovery.
+On the workstation at the actual 1,048,576-token context, eager and lazy clearing matched all six seeded outputs. Ready anonymous PSS fell from 29,669,536 to 15,742,960 KiB (13.28 GiB saved). Startup changed from 23.03 to 16.01 seconds. Mean committed decode rate was 16.28 versus 16.56 TPS, with total six-request wall times of 53.84 and 54.07 seconds. The virtual context and the original full-occupancy memory budget remain intact. [Full-context memory receipt](../research/receipts/workstation-lazy-full-context.jsonl). The actual i3 follow-up completed after the independent task and automatic service recovery.
+
+| Native full-context profile | Ready anonymous PSS (GiB) | Startup (s) | Committed decode TPS | Short-panel wall TPS | 2,200-token request (s) |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Eager plain | 28.36 | 20.25 | 10.43 | 7.65 | 99.97 |
+| Lazy plain | 15.08 | 15.28 | 10.52 | 7.48 | 90.94 |
+| Eager hybrid | 30.84 | 21.45 | 12.82 | 8.35 | 111.28 |
+| Lazy repaired hybrid | 16.23 | 16.97 | 12.91 | 8.45 | 109.14 |
+
+All four trials allocated the original full 1,048,576-token serving context. The 18 candidate sampled trajectories and three independent long-prompt responses matched their plain reference. The repaired hybrid saved 14.61 GiB of ready anonymous PSS and delivered the fastest committed decode and short-panel wall rate in this trial. The lazy allocation retains the full virtual context and original maximum-occupancy budget. The 30 committed TPS objective remains unmet. [Actual i3 memory and repair receipt](../research/receipts/shuttle-native-memory-20261220.jsonl).
 
 ### Isolated requests task timeout
 
