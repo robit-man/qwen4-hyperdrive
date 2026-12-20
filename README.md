@@ -100,7 +100,9 @@ curl -fsSL https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/main/set
 | Variable | Default | Description |
 |---|---|---|
 | `BACKEND` | `auto` | Detect CUDA and compare available backends; use `cpu` to force CPU-only |
-| `CTX` | `32768` | Requested deployment context; smaller contexts are attempted on failure |
+| `CTX` | `auto` | Automatically fit the native context to available memory; a number is an upper limit |
+| `RAM_RESERVE_MIB` | `auto` | Keep 5% of effective host RAM free, at least 2048 MiB; override in MiB |
+| `VRAM_RESERVE_MIB` | `auto` | Keep 5% of device VRAM free, at least 1024 MiB; override in MiB |
 | `PORT` | `17381` | Preferred loopback port; installer searches nearby ports if occupied |
 | `RETUNE` | `0` | Set to `1` to ignore saved profiles and rerun qualification |
 | `TRY_QUANTS` | `1` | Consider alternative GGUF quants if the reference quality gate passes |
@@ -109,7 +111,27 @@ curl -fsSL https://raw.githubusercontent.com/robit-man/qwen4-hyperdrive/main/set
 | `MODEL` | auto | Explicit readable local GGUF path for a fresh or forced qualification |
 | `REF` | `b13504` | llama.cpp source tag; use with `RETUNE=1` to qualify a different build |
 
-The advertised maximum model context is 1,048,576 tokens, but practical context capacity and throughput depend on hardware. A successful short-context benchmark does not qualify the full native context.
+By default the deployment reads the model's native context limit and measures host RAM (including cgroup limits)
+and device memory. The pinned llama.cpp memory estimator calculates model, KV-cache and compute buffer requirements
+without loading model weights. Hyperdrive searches for the largest fitting context within the model limit,
+preserves the configured reserves and accounts for prompt-cache overhead. A numeric `CTX` sets a ceiling.
+The service recalculates capacity on startup, including changes in occupied memory, and tries smaller contexts if
+startup or sustained memory pressure requires it. The active context is verified through the server and reported to
+both agent clients. Use `qwen4ctl profile` to see the actual context and memory plan.
+
+The model advertises a maximum context of 1,048,576 tokens. Actual context capacity and decode throughput depend
+on the machine, selected cache format and currently available memory.
+
+A no-allocation test of the actual Qwen4 Q4_K_M GGUF with the pinned CPU estimator and Q8 KV cache
+produced these plans for a simulated 64 GiB host. The server still checks the actual memory reservation when it starts.
+
+| Available RAM before load | Automatic context | Estimated host memory | RAM reserve |
+| --- | ---: | ---: | ---: |
+| 55 GiB | 1,048,576 | 48.65 GiB | 3.20 GiB |
+| 44 GiB | 459,776 | 40.79 GiB | 3.20 GiB |
+| 40 GiB | 158,720 | 36.79 GiB | 3.20 GiB |
+
+These are memory estimates, not long-context inference speed or quality measurements.
 
 ## OpenCode
 
@@ -164,10 +186,24 @@ The installer deploys `qwen4-hyperdrive.service` as a systemd system service run
 | `qwen4ctl logs` | Follow the service journal |
 | `qwen4ctl health` | Check HTTP health |
 | `qwen4ctl metrics` | Read inference metrics |
+| `qwen4ctl prefill 5` | Measure processed prompt tokens, prefill time and decode over a 5-second interval |
 | `qwen4ctl profile` | Display active model, context and qualified profile |
 | `qwen4ctl endpoint` | Display actual server URL |
 | `qwen4ctl enable` | Enable automatic startup and start the service |
 | `qwen4ctl disable` | Disable automatic startup and stop the service |
+
+### Prefill on the Intel Core i3 / 64 GiB Shuttle
+
+The larger auto-sized context is reserved capacity. During each agent turn llama.cpp still processes the actual
+uncached prompt suffix; prompt caching is enabled for the live service. A tool call that returns a large block of
+text can cause a substantial new prefill on the four-core i3 even when the previous conversation is reused.
+The benchmark's independent prompt measurements deliberately set `cache_prompt=false`.
+
+Run `qwen4ctl prefill 5` during tool-heavy turns to sample the server's processed prompt-token count and prefill
+time alongside decode and the context high watermark. Freehand also records each model call's total input
+tokens, cached tokens and elapsed time in its session journal. A sudden rise in processed tokens with an
+otherwise retained cached prefix indicates new tool output; low cached-token counts across successive requests
+indicate prefix reprocessing. Long-context CPU throughput needs to be measured on the machine itself.
 
 Equivalent native commands:
 

@@ -10,7 +10,9 @@ export ROOT="$HOME/.cache/qwen4-hyperdrive"
 export STATE="$HOME/.local/share/qwen4-hyperdrive"
 export REF="${REF:-b13504}"
 export PORT="${PORT:-17381}"
-export CTX="${CTX:-32768}"
+export CTX="${CTX:-auto}"
+export RAM_RESERVE_MIB="${RAM_RESERVE_MIB:-auto}"
+export VRAM_RESERVE_MIB="${VRAM_RESERVE_MIB:-auto}"
 export BACKEND="${BACKEND:-auto}"
 export RETUNE="${RETUNE:-0}"
 export TRY_QUANTS="${TRY_QUANTS:-1}"
@@ -146,6 +148,8 @@ import signal
 import socket
 import shutil
 import hashlib
+import shlex
+import struct
 import pathlib
 import subprocess
 import urllib.request
@@ -176,7 +180,12 @@ SRC = ROOT / f"llama.cpp-{REF}"
 CPU_BIN = ROOT / f"build-{REF}-cpu/bin/llama-server"
 GPU_BIN = ROOT / f"build-{REF}-cuda/bin/llama-server"
 
-CTX = int(os.getenv("CTX", "32768"))
+CTX_SETTING = os.getenv("CTX", "auto").strip().lower()
+CTX = None if CTX_SETTING in ("auto", "0", "") else int(CTX_SETTING)
+if CTX is not None and CTX < 4096:
+    raise ValueError("CTX must be auto or at least 4096 tokens")
+RAM_RESERVE = os.getenv("RAM_RESERVE_MIB", "auto")
+VRAM_RESERVE = os.getenv("VRAM_RESERVE_MIB", "auto")
 BENCH = int(os.getenv("BENCH_TOKENS", "96"))
 
 CPUS = sorted(os.sched_getaffinity(0))
@@ -257,12 +266,66 @@ def apt(packages):
         run(["sudo", "apt-get", "install", "-y"] + missing)
 
 
-def available_ram():
-    for line in Path("/proc/meminfo").read_text().splitlines():
-        if line.startswith("MemAvailable:"):
-            return int(line.split()[1]) // 1024
+MIB = 1024 * 1024
+CONTEXT_STEP = 1024
 
-    return 65536
+
+def memory_snapshot():
+    """Use available physical memory and the effective memory limits of this process."""
+    values = {}
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        parts = line.split()
+        if parts and parts[0] in ("MemTotal:", "MemAvailable:"):
+            values[parts[0]] = int(parts[1]) * 1024
+    total, available = values["MemTotal:"], values["MemAvailable:"]
+    for line in Path("/proc/self/cgroup").read_text().splitlines():
+        fields = line.split(":", 2)
+        if len(fields) != 3:
+            continue
+        if fields[0] == "0":
+            root = Path("/sys/fs/cgroup")
+            limits, usage, reclaim = ("memory.max", "memory.high"), "memory.current", "inactive_file"
+        elif "memory" in fields[1].split(","):
+            root = Path("/sys/fs/cgroup/memory")
+            limits, usage, reclaim = ("memory.limit_in_bytes",), "memory.usage_in_bytes", "total_inactive_file"
+        else:
+            continue
+        group = root / fields[2].lstrip("/")
+        for directory in (group, *group.parents):
+            if directory != root and root not in directory.parents:
+                break
+            try:
+                used = int((directory / usage).read_text())
+            except (OSError, ValueError):
+                continue
+            try:
+                stats = dict(line.split() for line in (directory / "memory.stat").read_text().splitlines())
+                reclaimable = min(used, int(stats.get(reclaim, 0)))
+            except (OSError, ValueError):
+                reclaimable = 0
+            for limit_name in limits:
+                try:
+                    limit = int((directory / limit_name).read_text())
+                except (OSError, ValueError):
+                    continue
+                if limit <= 0 or limit >= 2**60:
+                    continue
+                total = min(total, limit)
+                available = min(available, max(0, limit - used + reclaimable))
+    return {"total_mib": total // MIB, "available_mib": min(total, available) // MIB}
+
+
+def available_ram():
+    return memory_snapshot()["available_mib"]
+
+
+def reserve_mib(setting, total, minimum):
+    if str(setting).lower() == "auto":
+        return max(minimum, math.ceil(total * .05))
+    value = int(setting)
+    if value < 256:
+        raise ValueError("Memory reserve must be auto or at least 256 MiB")
+    return value
 
 
 def valid_gguf(path):
@@ -572,7 +635,7 @@ def build(kind, nvcc=None):
         run(args + ["-DGGML_LTO=ON"])
         run([
             "cmake", "--build", directory,
-            "--target", "llama-server", "llama-bench",
+            "--target", "llama-server", "llama-bench", "llama-fit-params",
             "-j", str(L)
         ])
 
@@ -580,7 +643,7 @@ def build(kind, nvcc=None):
         run(args + ["-DGGML_LTO=OFF"])
         run([
             "cmake", "--build", directory,
-            "--target", "llama-server", "llama-bench",
+            "--target", "llama-server", "llama-bench", "llama-fit-params",
             "-j", str(L)
         ])
 
@@ -698,6 +761,258 @@ def change_arg(args, flag, value):
     return args
 
 
+# Read the model's context ceiling directly from GGUF metadata. Tensor data
+# and tokenizer arrays are skipped, so this does not load model weights.
+def gguf_context_limit(model):
+    widths = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4,
+              7: 1, 10: 8, 11: 8, 12: 8}
+    with open(model, "rb") as handle:
+        size = os.fstat(handle.fileno()).st_size
+
+        def read(n):
+            value = handle.read(n)
+            if len(value) != n:
+                raise ValueError("Truncated GGUF metadata")
+            return value
+
+        def skip(n):
+            if n < 0 or handle.tell() + n > size:
+                raise ValueError("Invalid GGUF metadata length")
+            handle.seek(n, os.SEEK_CUR)
+
+        def number(fmt):
+            return struct.unpack("<" + fmt, read(struct.calcsize(fmt)))[0]
+
+        def string(keep=False):
+            length = number("Q")
+            if keep:
+                if length > 65536:
+                    raise ValueError("Oversized GGUF metadata key")
+                return read(length).decode("utf-8")
+            skip(length)
+
+        if read(4) != b"GGUF" or number("I") not in (2, 3):
+            raise ValueError("Unsupported GGUF metadata format")
+        number("Q")   # tensor count
+        count = number("Q")
+        architecture = None
+        contexts = {}
+        for _ in range(count):
+            key, kind = string(True), number("I")
+            if key == "general.architecture" and kind == 8:
+                architecture = string(True)
+            elif key.endswith(".context_length") and kind in (4, 5, 10, 11):
+                contexts[key] = number({4: "I", 5: "i", 10: "Q", 11: "q"}[kind])
+            elif kind == 8:
+                string()
+            elif kind == 9:
+                element, length = number("I"), number("Q")
+                if element == 8:
+                    for _ in range(length):
+                        string()
+                elif element in widths:
+                    skip(widths[element] * length)
+                else:
+                    raise ValueError("Unknown GGUF array element type")
+            elif kind in widths:
+                skip(widths[kind])
+            else:
+                raise ValueError("Unknown GGUF metadata type")
+            if architecture and contexts.get(architecture + ".context_length"):
+                return contexts[architecture + ".context_length"]
+    raise ValueError("Model does not declare a native context length")
+
+
+def model_size_mib(model):
+    path = Path(model)
+    match = re.fullmatch(r"(.+)-([0-9]{5})-of-([0-9]{5})\.gguf", path.name)
+    if match:
+        prefix, _, count = match.groups()
+        files = [path.with_name(f"{prefix}-{index:05d}-of-{count}.gguf")
+                 for index in range(1, int(count) + 1)]
+    else:
+        files = [path]
+    return math.ceil(sum(file.stat().st_size for file in files) / MIB)
+
+
+def argument(args, flag, default):
+    return args[args.index(flag) + 1] if flag in args else default
+
+
+def estimator_binary(server):
+    tool = Path(server).with_name("llama-fit-params")
+    if not os.access(tool, os.X_OK):
+        # Existing installations built only the server and benchmark tools.
+        run(["cmake", "--build", str(tool.parent.parent),
+             "--target", "llama-fit-params", "-j", str(min(L, 4))])
+    if not os.access(tool, os.X_OK):
+        raise RuntimeError("Could not build llama.cpp's no-allocation memory estimator")
+    return str(tool)
+
+
+def estimator_args(args, ctx):
+    # Server-only settings such as prompt caching and HTTP flags are budgeted
+    # separately. The engine estimates the actual model, KV and graph buffers.
+    flags = ("-m", "-np", "-t", "-tb", "-b", "-ub", "-ctk", "-ctv", "-fa",
+             "--load-mode", "--lazy-mode")
+    out = []
+    for flag in flags:
+        if flag in args:
+            out += [flag, argument(args, flag, "")]
+    return out + ["-c", str(ctx)]
+
+
+def device_memory(binary):
+    result = subprocess.run([binary, "--list-devices"], capture_output=True, text=True,
+                            timeout=30, check=True)
+    devices = {}
+    for line in (result.stdout + result.stderr).splitlines():
+        match = re.fullmatch(r"\s*(\S+): .*?\((\d+) MiB, (\d+) MiB free\)\s*", line)
+        if match:
+            name, total, free = match.groups()
+            if int(total) > 0:
+                devices[name] = {"total_mib": int(total), "available_mib": int(free)}
+    return devices
+
+
+def shared_gpu_memory():
+    # Tegra CUDA allocations use the same physical RAM as the CPU.
+    if Path("/etc/nv_tegra_release").exists():
+        return True
+    try:
+        return b"nvidia,tegra" in Path("/proc/device-tree/compatible").read_bytes()
+    except OSError:
+        return False
+
+
+def estimate_context(record, tool, ctx, devices, gpu_margin, model_mib):
+    args = record["argv"]
+    backend = record["profile"]["backend"]
+    command = estimator_args(args, ctx)
+    if backend == "cpu":
+        placement = ["-ngl", "0"]
+    else:
+        # The native fitter resolves layer placement against current device
+        # memory for this explicit context. The print mode itself does not fit.
+        fit = subprocess.run([tool, *command, "-ngl", "auto", "--fit-target", str(gpu_margin)],
+                              text=True, capture_output=True, timeout=120)
+        if fit.returncode:
+            return None
+        line = next((line for line in fit.stdout.splitlines() if line.startswith("-c ")), None)
+        if line is None:
+            raise RuntimeError("llama-fit-params returned no fitted placement")
+        placement = shlex.split(line)
+        if argument(placement, "-c", "") != str(ctx) or "-ngl" not in placement:
+            return None
+        # The explicit fitted context is already present in command.
+        at = placement.index("-c")
+        del placement[at:at + 2]
+    result = subprocess.run([tool, *command, *placement, "--fit", "off", "--fit-print", "on"],
+                            text=True, capture_output=True, timeout=120)
+    if result.returncode:
+        print(f"Context estimate rejected {ctx:,} tokens: {result.stderr[-500:]}", flush=True)
+        return None
+    rows = {}
+    for line in result.stdout.splitlines():
+        match = re.fullmatch(r"(\S+)\s+(\d+)\s+(\d+)\s+(\d+)\s*", line)
+        if match:
+            name, model, kv, compute = match.groups()
+            rows[name] = (int(model), int(kv), int(compute))
+    if "Host" not in rows:
+        raise RuntimeError("llama-fit-params did not return the host allocation estimate")
+
+    host_model, host_kv, host_compute = rows.pop("Host")
+    # Include any lazily loaded/model-mapped weights omitted by the estimator's
+    # resident buffer breakdown. Account for the configured server prompt
+    # cache, bookkeeping, and an extra compute/KV budget for MTP draft state.
+    missing_weights = max(0, model_mib - host_model - sum(row[0] for row in rows.values()))
+    host_model += missing_weights
+    if backend == "cuda-cache":
+        host_model = max(host_model, model_mib)
+    speculative = argument(args, "--spec-type", "none")
+    extra = 2 if "draft-mtp" in speculative else 1
+    cache = int(argument(args, "--cache-ram", 0))
+    if cache < 0:
+        raise RuntimeError("An unlimited prompt RAM cache cannot be included in a bounded context plan")
+    host = host_model + extra * (host_kv + host_compute) + cache + 512
+    gpu = {name: model + extra * (kv + compute) for name, (model, kv, compute) in rows.items() if model + kv + compute}
+    if any(name not in devices for name in gpu):
+        return None
+    if shared_gpu_memory():
+        host += sum(gpu.values())
+    return {"host_mib": host, "gpu_mib": gpu}
+
+
+def context_plan(record, requested, ram_setting, vram_setting):
+    args = record["argv"]
+    model = argument(args, "-m", None)
+    native = gguf_context_limit(model)
+    ceiling = native if requested is None or requested == "auto" else min(native, int(requested))
+    if ceiling < 1:
+        raise ValueError("Invalid model context ceiling")
+    tool = estimator_binary(args[0])
+    memory = memory_snapshot()
+    ram_margin = reserve_mib(ram_setting, memory["total_mib"], 2048)
+    devices = device_memory(args[0]) if record["profile"]["backend"] != "cpu" else {}
+    if record["profile"]["backend"] != "cpu" and not devices:
+        raise RuntimeError("No device memory telemetry available for this CUDA profile")
+    margins = {name: reserve_mib(vram_setting, spec["total_mib"], 1024)
+               for name, spec in devices.items()}
+    gpu_margin = max(margins.values(), default=1024)
+    model_mib = model_size_mib(model)
+    measurements = {}
+
+    def fits(ctx):
+        if ctx not in measurements:
+            measurements[ctx] = estimate_context(record, tool, ctx, devices, gpu_margin, model_mib)
+        estimate = measurements[ctx]
+        return (estimate is not None and estimate["host_mib"] + ram_margin <= memory["available_mib"]
+                and all(used + margins[name] <= devices[name]["available_mib"]
+                        for name, used in estimate["gpu_mib"].items()))
+
+    # Search the native context range without allocating the model or KV
+    # cache. Recheck the selected size directly, rather than extrapolating an
+    # estimated number of bytes per token for hybrid attention architectures.
+    minimum = min(4096, ceiling)
+    if not fits(minimum):
+        raise RuntimeError(f"Insufficient memory for {minimum:,} tokens with a {ram_margin} MiB RAM reserve")
+    if fits(ceiling):
+        chosen = ceiling
+    else:
+        low = math.ceil(minimum / CONTEXT_STEP)
+        high = ceiling // CONTEXT_STEP
+        chosen = minimum
+        while low <= high:
+            mid = (low + high) // 2
+            context = mid * CONTEXT_STEP
+            if context < ceiling and fits(context):
+                chosen = context
+                low = mid + 1
+            else:
+                high = mid - 1
+    estimate = measurements[chosen]
+    print(f"Context plan: {chosen:,}/{native:,} tokens, estimated host {estimate['host_mib']} MiB, "
+          f"available {memory['available_mib']} MiB, reserve {ram_margin} MiB", flush=True)
+    adjusted = change_arg(args, "--fit-target", gpu_margin) if devices else list(args)
+    if "--cache-prompt" not in adjusted and "--no-cache-prompt" not in adjusted:
+        adjusted.append("--cache-prompt")
+    return {"context": chosen, "native_context": native, "requested_context": requested,
+            "ram_reserve_mib": ram_margin, "vram_reserve_mib": margins, "memory": memory,
+            "devices": devices, "estimate": estimate, "argv": adjusted}
+
+
+def plan_fits_now(plan, binary):
+    if available_ram() < plan["estimate"]["host_mib"] + plan["ram_reserve_mib"]:
+        return False
+    if plan["devices"]:
+        live = device_memory(binary)
+        return all(
+            name in live and live[name]["available_mib"] >= used + plan["vram_reserve_mib"][name]
+            for name, used in plan["estimate"]["gpu_mib"].items()
+        )
+    return True
+
+
 def completion(port, prompt, n):
     result = request(port, "/completion", {
         "prompt": prompt,
@@ -715,8 +1030,12 @@ def completion(port, prompt, n):
     return result
 
 
-def start(args, port, context, log=None):
+def start(args, port, context, log=None, ram_floor=768, memory_plan=None):
     free_port(port)
+    if memory_plan and not plan_fits_now(memory_plan, args[0]):
+        raise RuntimeError("Available memory changed since context planning; retry a smaller context")
+    if available_ram() < ram_floor:
+        raise RuntimeError(f"Available RAM is below the {ram_floor} MiB reserve")
 
     cmd = change_arg(args, "--port", port)
     cmd = change_arg(cmd, "--host", "127.0.0.1")
@@ -745,12 +1064,12 @@ def start(args, port, context, log=None):
                     f"Server exited: {p.returncode}"
                 )
 
-            if available_ram() < 768:
-                raise RuntimeError("Critical memory pressure")
+            if available_ram() < ram_floor:
+                raise RuntimeError(f"Memory pressure: below {ram_floor} MiB RAM reserve")
 
             try:
                 health = request(
-                    port, "/health", timeout=2
+                    port, "/health", timeout=1
                 )
 
                 if health.get("status") == "ok":
@@ -759,14 +1078,24 @@ def start(args, port, context, log=None):
             except Exception:
                 pass
 
-            time.sleep(2)
+            time.sleep(.5)
 
         else:
             raise RuntimeError("Server startup timed out")
 
-        # Verify actual inference, not just HTTP health.
-        completion(port, "2 + 2 =", 4)
-
+        # Verify actual inference and obtain the context exposed to API clients.
+        result = completion(port, "2 + 2 =", 4)
+        props = request(port, "/props", timeout=5)
+        actual = props.get("default_generation_settings", {}).get("n_ctx")
+        if not isinstance(actual, int) or actual <= 0:
+            actual = result.get("generation_settings", {}).get("n_ctx")
+        if not isinstance(actual, int) or actual <= 0:
+            raise RuntimeError("Server did not report its active context size")
+        if actual > context + CONTEXT_STEP - 1:
+            raise RuntimeError(f"Server context {actual:,} exceeds the measured plan of {context:,}")
+        p.actual_context = actual
+        if available_ram() < ram_floor:
+            raise RuntimeError(f"Inference exceeds {ram_floor} MiB RAM reserve")
         return p
 
     except BaseException:
@@ -880,6 +1209,7 @@ def make_profile(
         "--cache-ram", "1024",
         "--ctx-checkpoints", "8",
         "--jinja",
+        "--cache-prompt",
         "--metrics",
         "--host", "127.0.0.1",
         "--port", "17381"
@@ -1074,11 +1404,10 @@ def trial(record, check=False):
     print("\nPROFILE:", record["profile"])
 
     try:
+        plan = context_plan(record, record["context"], RAM_RESERVE, VRAM_RESERVE)
         with path.open("w") as log:
-            p = start(
-                record["argv"], port,
-                record["context"], log
-            )
+            p = start(plan["argv"], port, plan["context"], log,
+                      ram_floor=plan["ram_reserve_mib"], memory_plan=plan)
 
             prompts = [
                 "Explain the architecture of a distributed "
@@ -1116,6 +1445,10 @@ def trial(record, check=False):
                 )
 
             r = dict(record)
+            r["context"] = p.actual_context
+            r["profile"] = dict(record["profile"], ctx=p.actual_context)
+            r["argv"] = change_arg(record["argv"], "-c", p.actual_context)
+            r["memory_plan"] = plan
             r["score"] = math.sqrt(rates[0] * rates[1])
             r["log"] = str(path)
             r["quality"] = quality(port) if check else None
@@ -1157,11 +1490,14 @@ def fresh_install():
 
     reference = None
 
+    # Compare performance at a bounded benchmark size. Serving chooses the
+    # full memory-fit context separately after selecting a qualified profile.
+    benchmark_context = min(CTX or 32768, 32768)
     for context in sorted(
-        {min(CTX, 32768), 8192, 4096},
+        {benchmark_context, 8192, 4096},
         reverse=True
     ):
-        if context > CTX:
+        if context > benchmark_context:
             continue
 
         reference = trial(
@@ -1343,7 +1679,6 @@ def prepare():
     preferred = int(os.getenv("PORT", "17381"))
 
     assert 1024 <= preferred <= 65535
-    assert 4096 <= CTX <= 1048576
 
     port = None
 
@@ -1365,12 +1700,18 @@ def prepare():
             f"selected {port} instead."
         )
 
+    # Old benchmark profiles can use an existing backend built without the
+    # estimator. Build it during setup so a service restart needs no compiler.
+    for binary in dict.fromkeys(record["argv"][0] for record in profiles):
+        estimator_binary(binary)
     atomic_json(STATE / "settings.json", {
         "port": port,
-        "context": CTX
+        "context": CTX if CTX is not None else "auto",
+        "ram_reserve_mib": RAM_RESERVE,
+        "vram_reserve_mib": VRAM_RESERVE
     })
 
-    print(f"Persistent API port: {port}")
+    print(f"Persistent API port: {port}, context cap: {CTX if CTX is not None else 'auto'}")
 
 
 # ============================================================
@@ -1382,7 +1723,9 @@ def serve():
     profiles = read_json(STATE / "profiles.json")
 
     port = settings["port"]
-    requested = settings["context"]
+    requested = settings.get("context", "auto")
+    ram_setting = settings.get("ram_reserve_mib", "auto")
+    vram_setting = settings.get("vram_reserve_mib", "auto")
 
     active = STATE / "active.json"
     active.unlink(missing_ok=True)
@@ -1396,12 +1739,17 @@ def serve():
     tried = set()
 
     for record in profiles:
-        contexts = list(dict.fromkeys([
-            requested,
-            min(requested, record.get("context", requested)),
-            min(requested, 8192),
-            4096
-        ]))
+        try:
+            plan = context_plan(record, requested, ram_setting, vram_setting)
+        except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"Context planning failed for {record['profile'].get('backend')}: {exc}", flush=True)
+            continue
+        chosen = plan["context"]
+        minimum = min(4096, chosen)
+        contexts = list(dict.fromkeys([chosen, max(minimum, chosen * 3 // 4 // CONTEXT_STEP * CONTEXT_STEP),
+                                      max(minimum, chosen // 2 // CONTEXT_STEP * CONTEXT_STEP),
+                                      min(chosen, record.get("context", chosen)), min(chosen, 8192), minimum]))
+        contexts = sorted(contexts, reverse=True)
 
         for ctx in contexts:
             p = None
@@ -1416,20 +1764,33 @@ def serve():
             tried.add(signature)
 
             try:
-                p = start(
-                    record["argv"], port, ctx
-                )
+                # Recheck memory before each retry: a competing process may
+                # have consumed RAM since the previous model was stopped.
+                attempt = plan if ctx == chosen else context_plan(record, ctx, ram_setting, vram_setting)
+                if not plan_fits_now(attempt, record["argv"][0]):
+                    attempt = context_plan(record, ctx, ram_setting, vram_setting)
+                p = start(attempt["argv"], port, attempt["context"],
+                          ram_floor=attempt["ram_reserve_mib"], memory_plan=attempt)
+                if attempt["devices"] and not shared_gpu_memory():
+                    free_devices = device_memory(attempt["argv"][0])
+                    for name, used in attempt["estimate"]["gpu_mib"].items():
+                        if used and (name not in free_devices or
+                                     free_devices[name]["available_mib"] < attempt["vram_reserve_mib"][name]):
+                            raise RuntimeError(f"Device {name} is below its VRAM reserve")
 
+                actual = p.actual_context
                 atomic_json(active, {
                     "port": port,
-                    "context": ctx,
-                    "profile": record["profile"],
-                    "benchmark_tps": record.get("score")
+                    "context": actual,
+                    "profile": dict(record["profile"], ctx=actual),
+                    "benchmark_tps": record.get("score"),
+                    "context_plan": {key: value for key, value in attempt.items() if key != "argv"},
+                    "available_ram_mib": available_ram()
                 })
 
                 print(
                     f"READY http://127.0.0.1:{port}/v1 "
-                    f"context={ctx}",
+                    f"context={actual}",
                     flush=True
                 )
 
@@ -1438,23 +1799,20 @@ def serve():
                 while p.poll() is None:
                     low = (
                         low + 1
-                        if available_ram() < 768
+                        if available_ram() < attempt["ram_reserve_mib"]
                         else 0
                     )
 
                     if low >= 3:
                         raise RuntimeError(
-                            "Critical RAM pressure"
+                            "Sustained RAM pressure below the configured reserve"
                         )
 
                     time.sleep(2)
 
-                print(
-                    "Inference process exited. "
-                    "Trying fallback profile."
+                raise RuntimeError(
+                    f"Inference process exited with status {p.returncode}; trying a smaller context"
                 )
-
-                break
 
             except KeyboardInterrupt:
                 return
@@ -1493,6 +1851,53 @@ def wait_ready(timeout=900):
     raise RuntimeError(
         "Server not ready. Inspect qwen4ctl logs."
     )
+
+
+# Compare live prefill counters across an interval without changing or
+# interrupting the active generation. The server counts processed prompt
+# tokens here, while client usage reports the full prompt and cached prefix.
+PREFILL_COUNTERS = ("prompt_tokens_total", "prompt_seconds_total",
+                    "tokens_predicted_total", "tokens_predicted_seconds_total")
+
+
+def prefill_counters(port):
+    with OPENER.open(f"http://127.0.0.1:{port}/metrics", timeout=5) as response:
+        text = response.read(1024 * 1024).decode()
+    counters = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0].startswith("llamacpp:"):
+            key = parts[0][len("llamacpp:"):]
+            if key in (*PREFILL_COUNTERS, "requests_processing", "requests_deferred", "n_tokens_max"):
+                counters[key] = float(parts[1])
+    if not all(key in counters for key in PREFILL_COUNTERS):
+        raise RuntimeError("The server did not expose the expected prefill counters")
+    return counters
+
+
+def prefill_delta(before, after):
+    result = {key: after[key] - before[key] for key in PREFILL_COUNTERS}
+    if any(value < 0 for value in result.values()):
+        raise RuntimeError("Server counters reset during the measurement; retry after it is ready")
+    seconds = result["prompt_seconds_total"]
+    return {"processed_prompt_tokens": int(result["prompt_tokens_total"]),
+            "prefill_seconds": round(seconds, 3),
+            "prefill_tokens_per_second": round(result["prompt_tokens_total"] / seconds, 2) if seconds else None,
+            "generated_tokens": int(result["tokens_predicted_total"]),
+            "decode_seconds": round(result["tokens_predicted_seconds_total"], 3),
+            "context_high_water": int(after.get("n_tokens_max", 0)),
+            "requests_processing": int(after.get("requests_processing", 0)),
+            "requests_deferred": int(after.get("requests_deferred", 0))}
+
+
+def report_prefill(seconds):
+    if not math.isfinite(seconds) or not 0.5 <= seconds <= 300:
+        raise ValueError("Sample interval must be 0.5–300 seconds")
+    port = read_json(STATE / "settings.json")["port"]
+    before = prefill_counters(port)
+    time.sleep(seconds)
+    result = prefill_delta(before, prefill_counters(port))
+    print(json.dumps({"sample_seconds": seconds, **result}, indent=2))
 
 
 # ============================================================
@@ -1692,6 +2097,9 @@ elif mode == "ready":
         indent=2
     ))
 
+elif mode == "prefill":
+    report_prefill(float(sys.argv[2]) if len(sys.argv) > 2 else 5.0)
+
 elif mode == "endpoint":
     settings = read_json(STATE / "settings.json")
     print(f"http://127.0.0.1:{settings['port']}")
@@ -1795,11 +2203,14 @@ case "${1:-status}" in
     endpoint)
         python3 "$RUNTIME" endpoint
         ;;
+    prefill)
+        python3 "$RUNTIME" prefill "${2:-5}"
+        ;;
     profile)
         cat "$HOME/.local/share/qwen4-hyperdrive/active.json"
         ;;
     *)
-        echo "Usage: qwen4ctl {start|stop|restart|status|logs|enable|disable|health|metrics|endpoint|profile}"
+        echo "Usage: qwen4ctl {start|stop|restart|status|logs|enable|disable|health|metrics|prefill|endpoint|profile}"
         exit 1
         ;;
 esac
@@ -1870,6 +2281,7 @@ SERVICE MANAGEMENT
     qwen4ctl logs
     qwen4ctl health
     qwen4ctl metrics
+    qwen4ctl prefill 5
     qwen4ctl profile
     qwen4ctl endpoint
     qwen4ctl enable
