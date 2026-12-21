@@ -222,6 +222,21 @@ tokens, cached tokens and elapsed time in its session journal. A sudden rise in 
 otherwise retained cached prefix indicates new tool output; low cached-token counts across successive requests
 indicate prefix reprocessing. Long-context CPU throughput needs to be measured on the machine itself.
 
+### Persistent prompt state
+
+When the qualified native engine supports disk prompt caching, Hyperdrive uses a private, bounded cache on
+local storage. The size is automatically limited to one eighth of available disk space and at most 32 GiB.
+The existing RAM budget and qualified context size are preserved. Compatible prompts evicted from RAM
+can be loaded from disk on later requests and after a restart.
+
+An idle single-slot server can also save a restart checkpoint for a longer prompt that exceeds the RAM
+cache limit. A subsequent startup restores it only when the model files, engine, context and inference
+configuration match. Full-context snapshots are skipped when there is insufficient storage or RAM for
+safe restoration. The active runtime profile reports the cache budget and restored token count.
+
+On the first deployment, existing live inference completes before the automatic updater restarts the server.
+The old runtime did not persist its prompt state, so that first restart may still require a cold prefill.
+
 ### CPU proposal qualification
 
 For the full Qwen4 target, Hyperdrive can evaluate prompt-lookup proposals and pinned external MTP and DFlash2 heads. The target GGUF, expert routing, KV precision and qualified runtime controls are retained. Proposal downloads are revision and SHA-256 pinned. Candidates must produce the same greedy token sequence as the unspeculated target on the qualification panel, preserve the existing quality checks and improve measured committed-token throughput without materially reducing total generated throughput. Finalists are evaluated on different prompts at the full serving context, with greedy token equality and fixed-seed tests of the server’s normal sampling policy. The normal-sampling check includes a cached follow-up and must independently improve decode throughput while retaining matching output tokens. Existing speculative profiles are revalidated against the same full-context non-speculative reference, which remains available if the installed profile fails parity or materially slows normal sampling. The runtime retains the previous profile if a candidate fails or qualification times out. The bounded startup qualification can take up to 12 minutes once per target and engine profile. Set `OPTIMIZE_SPECULATION=0` when running the installer to skip it.

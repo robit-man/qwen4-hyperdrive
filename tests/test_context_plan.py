@@ -28,6 +28,74 @@ def functions(*names, **overrides):
 
 
 class ContextTests(unittest.TestCase):
+    def test_persistent_prompt_cache_preserves_the_qualified_memory_plan(self):
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            scope = functions("persistent_prompt_plan", "argument", "change_arg",
+                              ROOT=Path(directory),
+                              capture=lambda _: "--cache-disk PATH --slot-save-path PATH",
+                              shutil=SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=500 * 1024 * MIB)))
+            original = {"argv": ["server", "--cache-ram", "1024"], "context": 1048576,
+                        "estimate": {"host_mib": 58373}, "ram_reserve_mib": 3206}
+            plan = scope["persistent_prompt_plan"](original)
+            self.assertEqual(plan["context"], original["context"])
+            self.assertEqual(plan["estimate"], original["estimate"])
+            self.assertEqual(plan["prompt_cache"]["disk_mib"], 32768)
+            self.assertEqual(plan["prompt_cache"]["ram_mib"], 1024)
+            self.assertIn("--slot-save-path", plan["argv"])
+            self.assertNotIn("--cache-disk", original["argv"])
+            self.assertEqual((Path(directory) / "prompt-cache").stat().st_mode & 0o777, 0o700)
+
+            scope["capture"] = lambda _: "older engine"
+            self.assertIs(scope["persistent_prompt_plan"](original), original)
+            scope["capture"] = lambda _: "--cache-disk PATH --slot-save-path PATH"
+            scope["shutil"] = SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=512 * MIB))
+            self.assertIs(scope["persistent_prompt_plan"](original), original)
+
+    def test_restart_checkpoint_is_saved_only_when_idle_and_restored_only_for_matching_state(self):
+        import hashlib
+        import json
+        from types import SimpleNamespace
+
+        with tempfile.TemporaryDirectory() as directory:
+            folder = Path(directory)
+            binary, model = folder / "server", folder / "model.gguf"
+            binary.write_bytes(b"engine")
+            model.write_bytes(b"weights")
+            calls = []
+            busy = False
+
+            def request(port, path, payload=None, timeout=None):
+                calls.append(path)
+                if path == "/slots":
+                    return [{"id": 0, "is_processing": busy}]
+                if "action=save" in path:
+                    (folder / payload["filename"]).write_bytes(b"checkpoint")
+                    return {"n_saved": 2048}
+                return {"n_restored": 2048}
+
+            scope = functions("save_restart_checkpoint", "restore_restart_checkpoint",
+                              "restart_checkpoint_key", "argument",
+                              hashlib=hashlib, json=json, request=request,
+                              available_ram=lambda: 16000,
+                              read_json=lambda p, default: json.loads(p.read_text()) if p.exists() else default,
+                              atomic_json=lambda p, v: p.write_text(json.dumps(v)),
+                              shutil=SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=100000 * MIB)))
+            plan = {"argv": [str(binary), "-m", str(model), "-ctk", "q8_0", "-ctv", "q8_0"],
+                    "estimate": {"host_mib": 30000}, "ram_reserve_mib": 3200,
+                    "prompt_cache": {"slot_dir": str(folder), "slot_max_mib": 2048}}
+            scope["save_restart_checkpoint"](17381, plan, 1048576)
+            self.assertTrue((folder / "slot.bin").exists())
+            self.assertEqual(scope["restore_restart_checkpoint"](17381, plan, 1048576), 2048)
+            self.assertEqual(scope["restore_restart_checkpoint"](17381, plan, 32768), 0)
+            busy = True
+            scope["save_restart_checkpoint"](17381, plan, 1048576)
+            self.assertEqual(calls.count("/slots/0?action=save"), 1)
+            self.assertEqual(calls.count("/slots/0?action=restore"), 1)
+            model.write_bytes(b"new weights")
+            self.assertEqual(scope["restore_restart_checkpoint"](17381, plan, 1048576), 0)
+
     def test_vision_projector_is_pinned_to_supported_target(self):
         downloads = []
         def download(*args, **kwargs):

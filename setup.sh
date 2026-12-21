@@ -890,12 +890,12 @@ def free_port(port=0):
         return s.getsockname()[1]
 
 
-def stop_process(p):
+def stop_process(p, timeout=15):
     if p and p.poll() is None:
         p.terminate()
 
         try:
-            p.wait(timeout=15)
+            p.wait(timeout=timeout)
         except subprocess.TimeoutExpired:
             p.kill()
             p.wait()
@@ -1228,6 +1228,7 @@ def context_plan_for_start(record, requested, ram_setting, vram_setting):
     plan = context_plan(record, requested, ram_setting, vram_setting)
     if requested != "auto" or plan["context"] >= plan["native_context"]:
         return plan
+
     # Context estimation may overlap teardown of a previous inference worker.
     # Recheck a material increase in available RAM before committing to the
     # smaller automatic context. Explicit context limits remain authoritative.
@@ -1241,6 +1242,130 @@ def context_plan_for_start(record, requested, ram_setting, vram_setting):
         if time.monotonic() >= deadline:
             return plan
         time.sleep(1)
+
+
+def persistent_prompt_plan(plan):
+    """Keep compatible prompt states on local storage without lowering the context."""
+    args = plan["argv"]
+    if int(argument(args, "--cache-ram", 0)) <= 0:
+        return plan
+    try:
+        help_text = capture([args[0], "--help"])
+        if "--cache-disk" not in help_text:
+            return plan
+        free_mib = shutil.disk_usage(ROOT).free // MIB
+        quota = min(32768, free_mib // 8)
+        if quota < 1024:
+            return plan
+        cache_root = ROOT / "prompt-cache"
+        disk = cache_root / "entries"
+        disk.mkdir(parents=True, exist_ok=True, mode=0o700)
+        cache_root.chmod(0o700)
+        disk.chmod(0o700)
+        adjusted = change_arg(args, "--cache-disk", disk)
+        adjusted = change_arg(adjusted, "--cache-disk-max-size", quota)
+        cache = {"disk_mib": quota, "ram_mib": int(argument(args, "--cache-ram", 0))}
+        # Native RAM-to-disk eviction skips states larger than its RAM budget.
+        # A separate single-slot snapshot protects those long, idle contexts
+        # during a graceful supervisor restart. Leave room for the full state.
+        if "--slot-save-path" in help_text and free_mib >= plan["estimate"]["host_mib"] + 4096:
+            slot = cache_root / "restart"
+            slot.mkdir(exist_ok=True, mode=0o700)
+            slot.chmod(0o700)
+            for stale in slot.glob("pending-*.bin"):
+                stale.unlink(missing_ok=True)
+            adjusted = change_arg(adjusted, "--slot-save-path", str(slot) + "/")
+            cache.update(slot_dir=str(slot), slot_max_mib=quota)
+        return dict(plan, argv=adjusted, prompt_cache=cache)
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
+        print(f"Persistent prompt cache unavailable: {exc}", flush=True)
+        return plan
+
+
+def restart_checkpoint_key(args, context):
+    """Only restore a state created by the same engine, weights and context layout."""
+    ignored = {"--cache-disk", "--cache-disk-max-size", "--cache-disk-min-tokens",
+               "--cache-ram", "--slot-save-path", "--port", "--host"}
+    kept = []
+    skip = False
+    for arg in args:
+        if skip:
+            skip = False
+        elif arg in ignored:
+            skip = True
+        else:
+            kept.append(arg)
+    paths = [args[0], argument(args, "-m", None),
+             argument(args, "--mmproj", argument(args, "-mm", None)),
+             argument(args, "-md", argument(args, "--spec-draft-model", None))]
+    assets = []
+    for raw in paths:
+        if raw:
+            path = Path(raw).resolve()
+            stat = path.stat()
+            assets.append((str(path), stat.st_size, stat.st_mtime_ns, stat.st_ino))
+    return hashlib.sha256(json.dumps([kept, context, assets]).encode()).hexdigest()
+
+
+def save_restart_checkpoint(port, plan, context):
+    cache = plan.get("prompt_cache", {})
+    if not cache.get("slot_dir"):
+        return
+    folder = Path(cache["slot_dir"])
+    pending = folder / f"pending-{os.getpid()}.bin"
+    try:
+        slots = request(port, "/slots", timeout=3)
+        if not isinstance(slots, list) or len(slots) != 1 or slots[0].get("is_processing"):
+            return
+        if shutil.disk_usage(folder).free // MIB < plan["estimate"]["host_mib"] + 4096:
+            return
+        result = request(port, f"/slots/{slots[0]['id']}?action=save",
+                         {"filename": pending.name}, timeout=90)
+        size = pending.stat().st_size
+        tokens = int(result.get("n_saved", 0))
+        if tokens < 1024 or not 0 < size <= cache["slot_max_mib"] * MIB:
+            print(f"Restart checkpoint skipped: {tokens} tokens, {size // MIB} MiB", flush=True)
+            return
+        key = restart_checkpoint_key(plan["argv"], context)
+        os.replace(pending, folder / "slot.bin")
+        atomic_json(folder / "slot.json", {"key": key, "size": size, "tokens": tokens})
+        print(f"Saved restart checkpoint: {tokens:,} tokens, {size / MIB:.1f} MiB", flush=True)
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"Restart checkpoint save unavailable: {exc}", flush=True)
+    finally:
+        try:
+            pending.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def restore_restart_checkpoint(port, plan, context):
+    cache = plan.get("prompt_cache", {})
+    if not cache.get("slot_dir"):
+        return 0
+    folder = Path(cache["slot_dir"])
+    try:
+        meta = read_json(folder / "slot.json", {}) or {}
+        path = folder / "slot.bin"
+        if not isinstance(meta, dict) or not path.is_file() or meta.get("key") != restart_checkpoint_key(plan["argv"], context):
+            return 0
+        if path.stat().st_size != meta.get("size"):
+            return 0
+        # Restoring hybrid checkpoints can require temporary host buffers.
+        if available_ram() < plan["ram_reserve_mib"] + math.ceil(meta["size"] / MIB):
+            return 0
+        slots = request(port, "/slots", timeout=3)
+        if not isinstance(slots, list) or len(slots) != 1 or slots[0].get("is_processing"):
+            return 0
+        result = request(port, f"/slots/{slots[0]['id']}?action=restore",
+                         {"filename": path.name}, timeout=90)
+        tokens = int(result.get("n_restored", 0))
+        if tokens:
+            print(f"Restored restart checkpoint: {tokens:,} tokens", flush=True)
+        return tokens
+    except (OSError, ValueError, KeyError, RuntimeError) as exc:
+        print(f"Restart checkpoint restore unavailable: {exc}", flush=True)
+        return 0
 
 
 def plan_fits_now(plan, binary):
@@ -2546,6 +2671,7 @@ def serve():
 
         for ctx in contexts:
             p = None
+            attempt = None
 
             signature = (
                 tuple(record["argv"]), ctx
@@ -2562,6 +2688,7 @@ def serve():
                 attempt = plan if ctx == chosen else context_plan(record, ctx, ram_setting, vram_setting)
                 if not plan_fits_now(attempt, record["argv"][0]):
                     attempt = context_plan(record, ctx, ram_setting, vram_setting)
+                attempt = persistent_prompt_plan(attempt)
                 p = start(attempt["argv"], port, attempt["context"],
                           ram_floor=attempt["ram_reserve_mib"], memory_plan=attempt)
                 if attempt["devices"] and not shared_gpu_memory():
@@ -2574,6 +2701,7 @@ def serve():
                 actual = p.actual_context
                 if actual < minimum:
                     raise RuntimeError("Inference did not retain the profile's qualified context")
+                restored = restore_restart_checkpoint(port, attempt, actual)
                 atomic_json(active, {
                     "port": port,
                     "context": actual,
@@ -2588,6 +2716,7 @@ def serve():
                     "runtime_release": RUNTIME_RELEASE,
                     "runtime_digest": RUNTIME_DIGEST,
                     "context_plan": {key: value for key, value in attempt.items() if key != "argv"},
+                    "prompt_cache": {**attempt.get("prompt_cache", {}), "restored_tokens": restored},
                     "available_ram_mib": available_ram()
                 })
 
@@ -2618,6 +2747,8 @@ def serve():
                 )
 
             except KeyboardInterrupt:
+                if p is not None and p.poll() is None and attempt is not None:
+                    save_restart_checkpoint(port, attempt, p.actual_context)
                 return
 
             except Exception as exc:
@@ -2625,7 +2756,7 @@ def serve():
 
             finally:
                 active.unlink(missing_ok=True)
-                stop_process(p)
+                stop_process(p, timeout=60 if attempt and attempt.get("prompt_cache") else 15)
 
     raise SystemExit(1)
 
