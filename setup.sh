@@ -425,7 +425,7 @@ def download(repo, filename, gb, revision="main", pinned_size=None, pinned_sha25
 
     if valid_gguf(dst):
         if pinned_sha256 and (dst.stat().st_size != pinned_size or sha256_file(dst) != pinned_sha256):
-            raise RuntimeError(f"Pinned draft cache failed checksum: {dst}")
+            raise RuntimeError(f"Pinned asset cache failed checksum: {dst}")
         print(f"Reusing completed model: {dst}")
         return str(dst)
 
@@ -1013,6 +1013,30 @@ def argument(args, flag, default):
     return args[args.index(flag) + 1] if flag in args else default
 
 
+def vision_profile(record):
+    """Provision the original Qwen4 vision encoder for the supported target family."""
+    args = record["argv"]
+    if argument(args, "--mmproj", argument(args, "-mm", None)):
+        return record
+    model = argument(args, "-m", "")
+    if "qwen4-35b-a3b" not in Path(model).name.lower():
+        return record
+    architecture, _ = gguf_context_limit(model, return_arch=True)
+    if architecture != "qwen4exp":
+        return record
+    # The publisher retained the original Qwen4 vision/video encoder in BF16.
+    # Pin its source revision, complete byte length and content digest.
+    projector = download(
+        "gfejer/Qwen4-35B-A3B-abliterated-GGUF",
+        "mmproj-Qwen4-35B-A3B-abliterated-BF16.gguf", 0.903,
+        revision="1dc9f4cfbb1a35757bcc03a17954fecb0ef3ac7c",
+        pinned_size=902822528,
+        pinned_sha256="d9810d453903a689fa68c62777933ddff7c0d0f82f26edf73916fa07c381a4f5",
+    )
+    # Keep projector memory in the host budget, including on discrete GPUs.
+    return dict(record, argv=[*args, "--mmproj", projector, "--no-mmproj-offload"])
+
+
 def estimator_binary(server):
     tool = Path(server).with_name("llama-fit-params")
     if not os.access(tool, os.X_OK):
@@ -1110,6 +1134,11 @@ def estimate_context(record, tool, ctx, devices, gpu_margin, model_mib):
     if cache < 0:
         raise RuntimeError("An unlimited prompt RAM cache cannot be included in a bounded context plan")
     host = host_model + extra * (host_kv + host_compute) + cache + 512
+    projector = argument(args, "--mmproj", argument(args, "-mm", None))
+    if projector:
+        # llama-fit-params estimates the text model only. Reserve the full
+        # projector weights and 2 GiB for image preprocessing and the vision graph.
+        host += model_size_mib(projector) + 2048
     if draft_model:
         # Our pinned DFlash2 head has five 2x128 KV-head layers; MTP has
         # one Qwen4 block with 2x256 heads plus the sparse attention indexer.
@@ -1299,6 +1328,9 @@ def start(args, port, context, log=None, ram_floor=768, memory_plan=None):
         # Verify actual inference and obtain the context exposed to API clients.
         result = completion(port, "2 + 2 =", 4)
         props = request(port, "/props", timeout=5)
+        p.vision_enabled = props.get("modalities", {}).get("vision") is True
+        if argument(cmd, "--mmproj", argument(cmd, "-mm", None)) and not p.vision_enabled:
+            raise RuntimeError("The configured vision projector did not enable image input")
         actual = props.get("default_generation_settings", {}).get("n_ctx")
         if not isinstance(actual, int) or actual <= 0:
             actual = result.get("generation_settings", {}).get("n_ctx")
@@ -2494,6 +2526,7 @@ def serve():
 
     for record in profiles:
         try:
+            record = vision_profile(record)
             plan = context_plan_for_start(record, requested, ram_setting, vram_setting)
         except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             print(f"Context planning failed for {record['profile'].get('backend')}: {exc}", flush=True)
@@ -2544,6 +2577,7 @@ def serve():
                 atomic_json(active, {
                     "port": port,
                     "context": actual,
+                    "vision": p.vision_enabled,
                     "profile": dict(record["profile"], ctx=actual),
                     "benchmark_tps": record.get("decode_tps", record.get("score")),
                     "benchmark_end_to_end_tps": record.get("score") if record.get("benchmark_version") == 2 else None,

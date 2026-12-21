@@ -28,6 +28,36 @@ def functions(*names, **overrides):
 
 
 class ContextTests(unittest.TestCase):
+    def test_vision_projector_is_pinned_to_supported_target(self):
+        downloads = []
+        def download(*args, **kwargs):
+            downloads.append((args, kwargs))
+            return "/models/mmproj.gguf"
+        scope = functions("vision_profile", "argument", download=download,
+                          gguf_context_limit=lambda *a, **k: ("qwen4exp", 1048576))
+        profile = {"argv": ["server", "-m", "/models/Qwen4-35B-A3B-OBLITERATED-Q4_K_M.gguf"]}
+        result = scope["vision_profile"](profile)
+        self.assertEqual(result["argv"][-3:], ["--mmproj", "/models/mmproj.gguf", "--no-mmproj-offload"])
+        self.assertEqual(downloads[0][1]["pinned_size"], 902822528)
+        self.assertEqual(len(downloads[0][1]["pinned_sha256"]), 64)
+        self.assertNotIn("--mmproj", profile["argv"])
+        self.assertIs(scope["vision_profile"](result), result)
+        unknown = {"argv": ["server", "-m", "/models/other.gguf"]}
+        self.assertIs(scope["vision_profile"](unknown), unknown)
+        self.assertEqual(len(downloads), 1)
+
+    def test_vision_projector_memory_is_budgeted(self):
+        scope = functions("estimate_context", "argument", "estimator_args",
+                          subprocess=type("Subprocess", (), {"run": staticmethod(lambda *a, **k:
+                              subprocess.CompletedProcess([], 0, "Host 18000 13000 2000\n", ""))}),
+                          shared_gpu_memory=lambda: False, model_size_mib=lambda _: 862)
+        record = {"argv": ["server", "-m", "target"], "profile": {"backend": "cpu"}}
+        estimate = scope["estimate_context"]
+        text = estimate(record, "fit", 1048576, {}, 1024, 33876)["host_mib"]
+        vision = estimate(dict(record, argv=[*record["argv"], "--mmproj", "projector", "--no-mmproj-offload"]),
+                          "fit", 1048576, {}, 1024, 33876)["host_mib"]
+        self.assertEqual(vision - text, 862 + 2048)
+
     def test_pinned_q8_mtp_budget_requires_verified_model_and_geometry(self):
         import hashlib
         with tempfile.TemporaryDirectory() as directory:
@@ -148,7 +178,7 @@ class ContextTests(unittest.TestCase):
                 return {"default_generation_settings": {"n_ctx": 65536}}
             raise AssertionError(path)
 
-        scope = functions("start", "change_arg", free_port=lambda port: port,
+        scope = functions("start", "change_arg", "argument", free_port=lambda port: port,
                           available_ram=lambda: 6000, request=get,
                           completion=lambda *a: {"generation_settings": {"n_ctx": 65536}},
                           stop_process=lambda p: None, json=__import__("json"))
