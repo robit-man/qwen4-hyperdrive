@@ -1264,7 +1264,17 @@ def persistent_prompt_plan(plan):
         disk.chmod(0o700)
         adjusted = change_arg(args, "--cache-disk", disk)
         adjusted = change_arg(adjusted, "--cache-disk-max-size", quota)
-        cache = {"disk_mib": quota, "ram_mib": int(argument(args, "--cache-ram", 0))}
+        ram = int(argument(args, "--cache-ram", 0))
+        estimate = dict(plan["estimate"])
+        # Retain the qualified context and model placement if reclaimable
+        # checkpoint writes have temporarily reduced available RAM.
+        shortfall = estimate["host_mib"] + plan["ram_reserve_mib"] + 128 - available_ram()
+        reduction = min(max(0, ram - 256), max(0, math.ceil(shortfall / 128) * 128))
+        if reduction:
+            ram -= reduction
+            estimate["host_mib"] -= reduction
+            adjusted = change_arg(adjusted, "--cache-ram", ram)
+        cache = {"disk_mib": quota, "ram_mib": ram}
         # Native RAM-to-disk eviction skips states larger than its RAM budget.
         # A separate single-slot snapshot protects those long, idle contexts
         # during a graceful supervisor restart. Leave room for the full state.
@@ -1276,7 +1286,7 @@ def persistent_prompt_plan(plan):
                 stale.unlink(missing_ok=True)
             adjusted = change_arg(adjusted, "--slot-save-path", str(slot) + "/")
             cache.update(slot_dir=str(slot), slot_max_mib=quota)
-        return dict(plan, argv=adjusted, prompt_cache=cache)
+        return dict(plan, argv=adjusted, estimate=estimate, prompt_cache=cache)
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         print(f"Persistent prompt cache unavailable: {exc}", flush=True)
         return plan
@@ -1377,6 +1387,15 @@ def plan_fits_now(plan, binary):
             name in live and live[name]["available_mib"] >= used + plan["vram_reserve_mib"][name]
             for name, used in plan["estimate"]["gpu_mib"].items()
         )
+    return True
+
+
+def wait_for_plan_memory(plan, binary, seconds=15):
+    deadline = time.monotonic() + seconds
+    while not plan_fits_now(plan, binary):
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(1)
     return True
 
 
@@ -2661,6 +2680,15 @@ def serve():
         if requested not in (None, "auto"):
             qualified_minimum = min(qualified_minimum, int(requested))
         minimum = max(min(4096, chosen), qualified_minimum)
+        if chosen < minimum and int(argument(record["argv"], "--cache-ram", 0)) > 256:
+            try:
+                if "--cache-disk" in capture([record["argv"][0], "--help"]):
+                    smaller = dict(record, argv=change_arg(record["argv"], "--cache-ram", 256))
+                    replanned = context_plan_for_start(smaller, requested, ram_setting, vram_setting)
+                    if replanned["context"] >= minimum:
+                        record, plan, chosen = smaller, replanned, replanned["context"]
+            except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
+                pass
         if chosen < minimum:
             print(f"Profile cannot retain its qualified {minimum:,}-token context; trying fallback", flush=True)
             continue
@@ -2686,9 +2714,11 @@ def serve():
                 # Recheck memory before each retry: a competing process may
                 # have consumed RAM since the previous model was stopped.
                 attempt = plan if ctx == chosen else context_plan(record, ctx, ram_setting, vram_setting)
-                if not plan_fits_now(attempt, record["argv"][0]):
-                    attempt = context_plan(record, ctx, ram_setting, vram_setting)
                 attempt = persistent_prompt_plan(attempt)
+                if not wait_for_plan_memory(attempt, record["argv"][0]):
+                    attempt = persistent_prompt_plan(context_plan(record, ctx, ram_setting, vram_setting))
+                if attempt["context"] < minimum:
+                    raise RuntimeError("Memory recheck cannot retain the qualified context")
                 p = start(attempt["argv"], port, attempt["context"],
                           ram_floor=attempt["ram_reserve_mib"], memory_plan=attempt)
                 if attempt["devices"] and not shared_gpu_memory():

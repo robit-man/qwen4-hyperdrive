@@ -34,6 +34,7 @@ class ContextTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             scope = functions("persistent_prompt_plan", "argument", "change_arg",
                               ROOT=Path(directory),
+                              available_ram=lambda: 62439,
                               capture=lambda _: "--cache-disk PATH --slot-save-path PATH",
                               shutil=SimpleNamespace(disk_usage=lambda _: SimpleNamespace(free=500 * 1024 * MIB)))
             original = {"argv": ["server", "--cache-ram", "1024"], "context": 1048576,
@@ -46,6 +47,12 @@ class ContextTests(unittest.TestCase):
             self.assertIn("--slot-save-path", plan["argv"])
             self.assertNotIn("--cache-disk", original["argv"])
             self.assertEqual((Path(directory) / "prompt-cache").stat().st_mode & 0o777, 0o700)
+            scope["available_ram"] = lambda: 61369
+            pressured = scope["persistent_prompt_plan"](original)
+            self.assertEqual(pressured["context"], original["context"])
+            self.assertEqual(pressured["ram_reserve_mib"], original["ram_reserve_mib"])
+            self.assertEqual(pressured["prompt_cache"]["ram_mib"], 640)
+            self.assertEqual(pressured["estimate"]["host_mib"], 57989)
 
             scope["capture"] = lambda _: "older engine"
             self.assertIs(scope["persistent_prompt_plan"](original), original)
